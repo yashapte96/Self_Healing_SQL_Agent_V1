@@ -1,0 +1,340 @@
+"""Test suite for the self-healing SQL agent.
+
+All LLM calls are mocked - no real API keys or network access required.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+import pytest
+from data.seed_db import seed_database
+from openai import RateLimitError
+from pydantic import ValidationError
+from src.graph import (
+    SecurityViolationError,
+    build_agent,
+    execute_sql_safely,
+    inspect_schema,
+    resolve_db_path,
+    run_agent,
+    validate_read_only_sql,
+)
+from src.llm_client import (
+    AllProvidersFailedError,
+    GenerationResult,
+    LLMClient,
+    LLMResponseError,
+)
+from src.schemas import SQLGenerationResponse
+
+# ---------------------------------------------------------------------------
+# Fixtures & fakes
+# ---------------------------------------------------------------------------
+
+@pytest.fixture()
+def db_path(tmp_path: Path) -> Path:
+    path = tmp_path / "test.db"
+    seed_database(path)
+    return path
+
+
+class FakeLLM:
+    """Scripted LLM stand-in. Each item is a SQLGenerationResponse or an Exception."""
+
+    def __init__(self, script: list[Any]) -> None:
+        self.script = list(script)
+        self.calls: list[dict[str, Any]] = []
+
+    def generate(self, user_question: str, database_schema: str, *,
+                 previous_sql: str | None = None,
+                 error_message: str | None = None) -> GenerationResult:
+        self.calls.append({
+            "question": user_question,
+            "schema": database_schema,
+            "previous_sql": previous_sql,
+            "error_message": error_message,
+        })
+        item = self.script.pop(0) if self.script else _resp("SELECT 1")
+        if isinstance(item, Exception):
+            raise item
+        if isinstance(item, SQLGenerationResponse):
+            return GenerationResult(response=item, provider="fake", model="fake-1")
+        return GenerationResult(response=item, provider="fake", model="fake-1")
+
+
+def _resp(sql: str, tables: list[str] | None = None) -> SQLGenerationResponse:
+    return SQLGenerationResponse(
+        sql_query=sql,
+        reasoning="test reasoning",
+        tables_used=tables or ["orders"],
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. Valid first-attempt SELECT
+# ---------------------------------------------------------------------------
+
+def test_valid_first_attempt_select(db_path: Path) -> None:
+    llm = FakeLLM([_resp("SELECT COUNT(*) AS n FROM orders", ["orders"])])
+    state = run_agent("How many orders?", db_path=db_path, llm=llm)
+    assert state["execution_status"] == "success"
+    assert state["query_results"]["rows"] == [[140]]
+    assert state["retry_count"] == 0
+    assert state["healed"] is False
+    assert len(state["attempt_history"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# 2-5. Security rejections
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "bad_sql",
+    [
+        "DROP TABLE orders",
+        "DELETE FROM orders WHERE order_id = 1",
+        "UPDATE orders SET status = 'x'",
+        "SELECT 1; SELECT 2",
+        "PRAGMA table_info(orders)",
+        "ATTACH DATABASE 'other.db' AS x",
+        "WITH x AS (SELECT 1) DELETE FROM orders",
+    ],
+)
+def test_security_violations_blocked(db_path: Path, bad_sql: str) -> None:
+    llm = FakeLLM([_resp(bad_sql)])
+    state = run_agent("do something bad", db_path=db_path, llm=llm,
+                      max_retries=3)
+    assert state["execution_status"] == "security_violation"
+    assert state["security_violation"] is True
+    # No retry: security violations terminate immediately.
+    assert len(llm.calls) == 1
+    assert len(state["attempt_history"]) == 1
+
+
+def test_write_keywords_inside_comment_blocked(db_path: Path) -> None:
+    # The keyword filter is intentionally conservative.
+    with pytest.raises(SecurityViolationError):
+        validate_read_only_sql("SELECT 1 -- DROP TABLE orders")
+
+
+# ---------------------------------------------------------------------------
+# 6. Read-only CTE execution
+# ---------------------------------------------------------------------------
+
+def test_readonly_cte_executes(db_path: Path) -> None:
+    sql = (
+        "WITH big AS (SELECT * FROM orders WHERE total_amount > 500) "
+        "SELECT COUNT(*) AS n FROM big"
+    )
+    result = execute_sql_safely(db_path, sql)
+    assert result["columns"] == ["n"]
+    assert result["row_count"] == 1
+
+
+def test_cte_via_agent(db_path: Path) -> None:
+    sql = (
+        "WITH monthly AS (SELECT strftime('%Y-%m', order_date) AS m, "
+        "SUM(total_amount) AS rev FROM orders GROUP BY m) "
+        "SELECT m, rev FROM monthly ORDER BY rev DESC LIMIT 3"
+    )
+    llm = FakeLLM([_resp(sql, ["orders"])])
+    state = run_agent("top months by revenue", db_path=db_path, llm=llm)
+    assert state["execution_status"] == "success"
+    assert state["query_results"]["row_count"] == 3
+
+
+# ---------------------------------------------------------------------------
+# 7. Schema discovery
+# ---------------------------------------------------------------------------
+
+def test_schema_discovery(db_path: Path) -> None:
+    schema = inspect_schema(db_path)
+    for table in ("customers", "products", "orders", "support_tickets"):
+        assert f"Table {table}:" in schema
+    assert "customer_id INTEGER" in schema
+    assert "FOREIGN KEY" in schema
+
+
+def test_schema_passed_to_llm(db_path: Path) -> None:
+    llm = FakeLLM([_resp("SELECT COUNT(*) AS n FROM orders")])
+    run_agent("count orders", db_path=db_path, llm=llm)
+    assert "Table orders:" in llm.calls[0]["schema"]
+
+
+# ---------------------------------------------------------------------------
+# 8. Invalid LLM structured responses
+# ---------------------------------------------------------------------------
+
+def test_pydantic_rejects_empty_fields() -> None:
+    with pytest.raises(ValidationError):
+        SQLGenerationResponse(sql_query="  ", reasoning="r", tables_used=["t"])
+    with pytest.raises(ValidationError):
+        SQLGenerationResponse(sql_query="SELECT 1", reasoning="", tables_used=["t"])
+    with pytest.raises(ValidationError):
+        SQLGenerationResponse(sql_query="SELECT 1", reasoning="r", tables_used=[])
+
+
+def test_llm_client_rejects_malformed_json() -> None:
+    client = LLMClient(primary="groq")
+    fake_openai = MagicMock()
+    fake_openai.chat.completions.create.return_value = MagicMock(
+        choices=[MagicMock(message=MagicMock(content="not json at all"))]
+    )
+    with (
+        patch.object(client, "_get_client", return_value=fake_openai),
+        pytest.raises(LLMResponseError),
+    ):
+        client.generate("q", "schema")
+
+
+def test_llm_client_validates_structured_output() -> None:
+    client = LLMClient(primary="groq")
+    payload = {"sql_query": "SELECT 1", "reasoning": "ok", "tables_used": ["t"]}
+    fake_openai = MagicMock()
+    fake_openai.chat.completions.create.return_value = MagicMock(
+        choices=[MagicMock(message=MagicMock(content=json.dumps(payload)))]
+    )
+    with patch.object(client, "_get_client", return_value=fake_openai):
+        result = client.generate("q", "schema")
+    assert result.response.sql_query == "SELECT 1"
+    assert result.provider == "groq"
+
+
+# ---------------------------------------------------------------------------
+# 9. Provider fallback
+# ---------------------------------------------------------------------------
+
+def _rate_limit_error() -> RateLimitError:
+    return RateLimitError(
+        message="rate limited", response=MagicMock(status_code=429), body=None
+    )
+
+
+def test_provider_fallback_on_retryable_error() -> None:
+    client = LLMClient(primary="groq")
+    payload = {"sql_query": "SELECT 1", "reasoning": "ok", "tables_used": ["t"]}
+
+    groq_client = MagicMock()
+    groq_client.chat.completions.create.side_effect = _rate_limit_error()
+    hf_client = MagicMock()
+    hf_client.chat.completions.create.return_value = MagicMock(
+        choices=[MagicMock(message=MagicMock(content=json.dumps(payload)))]
+    )
+
+    def fake_get_client(name: str):
+        return groq_client if name == "groq" else hf_client
+
+    with patch.object(client, "_get_client", side_effect=fake_get_client):
+        result = client.generate("q", "schema")
+
+    assert result.provider == "huggingface"
+    assert [a.provider for a in client.attempts] == ["groq", "huggingface"]
+
+
+def test_no_fallback_on_auth_error() -> None:
+    from openai import AuthenticationError
+
+    client = LLMClient(primary="groq")
+    groq_client = MagicMock()
+    groq_client.chat.completions.create.side_effect = AuthenticationError(
+        message="bad key", response=MagicMock(status_code=401), body=None
+    )
+    with (
+        patch.object(client, "_get_client", return_value=groq_client),
+        pytest.raises(AuthenticationError),
+    ):
+        client.generate("q", "schema")
+
+
+def test_all_providers_failed_raises_actionable_error() -> None:
+    client = LLMClient(primary="groq")
+    failing = MagicMock()
+    failing.chat.completions.create.side_effect = _rate_limit_error()
+    with (
+        patch.object(client, "_get_client", return_value=failing),
+        pytest.raises(AllProvidersFailedError) as exc_info,
+    ):
+        client.generate("q", "schema")
+    assert "API keys" in str(exc_info.value)
+
+
+# ---------------------------------------------------------------------------
+# 10. Missing database handling
+# ---------------------------------------------------------------------------
+
+def test_missing_database_raises(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        build_agent(tmp_path / "nonexistent.db", llm=FakeLLM([]))
+
+
+def test_cli_missing_db_path(tmp_path: Path) -> None:
+    from src.main import main
+    rc = main(["--query", "hi", "--db-path", str(tmp_path / "nope.db")])
+    assert rc == 2
+
+
+# ---------------------------------------------------------------------------
+# 11-13. Retry enforcement, error propagation, self-healing
+# ---------------------------------------------------------------------------
+
+def test_max_retry_enforcement(db_path: Path) -> None:
+    # LLM always emits a bad column -> every execution fails.
+    llm = FakeLLM([_resp("SELECT nope FROM orders")] * 10)
+    state = run_agent("bad query", db_path=db_path, llm=llm, max_retries=3)
+    assert state["execution_status"] == "error"
+    # 1 initial attempt + 3 healing retries = 4 executions max.
+    assert len(state["attempt_history"]) == 4
+    assert state["retry_count"] == 3
+    assert len(llm.calls) == 4
+
+
+def test_exact_error_propagated_between_retries(db_path: Path) -> None:
+    llm = FakeLLM([
+        _resp("SELECT wrong_col FROM orders"),
+        _resp("SELECT COUNT(*) AS n FROM orders"),
+    ])
+    state = run_agent("count orders", db_path=db_path, llm=llm)
+    assert state["execution_status"] == "success"
+    assert "no such column" in (llm.calls[1]["error_message"] or "")
+    assert llm.calls[1]["error_message"] == state["attempt_history"][0]["error"]
+    assert "wrong_col" in llm.calls[1]["previous_sql"]
+
+
+def test_successful_self_healing(db_path: Path) -> None:
+    llm = FakeLLM([
+        _resp("SELECT customer_name FROM orders"),  # bad column
+        _resp(
+            "SELECT c.first_name, c.last_name, SUM(o.total_amount) AS spent "
+            "FROM orders o JOIN customers c ON o.customer_id = c.customer_id "
+            "GROUP BY c.customer_id ORDER BY spent DESC LIMIT 1",
+            ["orders", "customers"],
+        ),
+    ])
+    state = run_agent("top customer by spend", db_path=db_path, llm=llm)
+    assert state["execution_status"] == "success"
+    assert state["healed"] is True
+    assert state["retry_count"] == 1
+    assert len(state["attempt_history"]) == 2
+    assert state["attempt_history"][0]["error"] is not None
+    assert "no such column" in state["attempt_history"][0]["error"]
+    assert state["attempt_history"][1]["error"] is None
+    assert state["query_results"]["row_count"] == 1
+    # The healed result must contain real data.
+    assert state["query_results"]["rows"][0][2] > 0
+
+
+def test_zero_retries_fails_immediately(db_path: Path) -> None:
+    llm = FakeLLM([_resp("SELECT nope FROM orders")] * 10)
+    state = run_agent("bad", db_path=db_path, llm=llm, max_retries=0)
+    assert len(llm.calls) == 1
+    assert len(state["attempt_history"]) == 1
+
+
+def test_resolve_db_path_relative_to_repo() -> None:
+    p = resolve_db_path("data/enterprise.db")
+    assert p.is_absolute()
+    assert p.name == "enterprise.db"

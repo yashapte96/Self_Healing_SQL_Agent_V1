@@ -197,7 +197,7 @@ def generate_sql_node(state: AgentState, llm: LLMClient, db_path: Path) -> dict[
         state, sql=result.response.sql_query, reasoning=result.response.reasoning,
         provider=result.provider, model=result.model,
     ))
-    return {
+    update: dict[str, Any] = {
         "database_schema": schema,
         "generated_sql": result.response.sql_query,
         "reasoning": result.response.reasoning,
@@ -207,19 +207,22 @@ def generate_sql_node(state: AgentState, llm: LLMClient, db_path: Path) -> dict[
         "attempt_history": history,
         "error_message": None,
     }
+    if state.get("attempt_history"):
+        # This generation is a self-healing retry.
+        update["retry_count"] = state.get("retry_count", 0) + 1
+    return update
 
 
 def execute_sql_node(state: AgentState, db_path: Path) -> dict[str, Any]:
     """Node 2: run the generated SQL under all read-only guards."""
     sql = state.get("generated_sql", "")
-    history = list(state.get("attempt_history", []))
+    history = [dict(h) for h in state.get("attempt_history", [])]
     try:
         result = execute_sql_safely(db_path, sql)
-        history.append(_record_attempt(
-            state, sql=sql, row_count=result["row_count"],
-            reasoning=state.get("reasoning", ""),
-            provider=state.get("provider_used"), model=state.get("model_used"),
-        ))
+        if history:
+            history[-1].update(
+                row_count=result["row_count"],
+            )
         return {
             "query_results": result,
             "execution_status": "success",
@@ -228,10 +231,8 @@ def execute_sql_node(state: AgentState, db_path: Path) -> dict[str, Any]:
             "healed": bool(state.get("retry_count", 0) > 0),
         }
     except SecurityViolationError as exc:
-        history.append(_record_attempt(
-            state, sql=sql, error=str(exc),
-            provider=state.get("provider_used"), model=state.get("model_used"),
-        ))
+        if history:
+            history[-1].update(error=str(exc))
         return {
             "error_message": str(exc),
             "execution_status": "security_violation",
@@ -239,16 +240,13 @@ def execute_sql_node(state: AgentState, db_path: Path) -> dict[str, Any]:
             "attempt_history": history,
         }
     except (sqlite3.Error, TimeoutError) as exc:
-        history.append(_record_attempt(
-            state, sql=sql, error=str(exc),
-            provider=state.get("provider_used"), model=state.get("model_used"),
-        ))
+        if history:
+            history[-1].update(error=str(exc))
         return {
             "error_message": str(exc),
             "execution_status": "error",
             "security_violation": False,
             "attempt_history": history,
-            "retry_count": state.get("retry_count", 0) + 1,
         }
 
 
