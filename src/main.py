@@ -15,7 +15,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from src.graph import resolve_db_path, run_agent
+from src.db import resolve_target
+from src.graph import confirm_pending_write, run_agent
 from src.llm_client import PROVIDERS
 from src.schemas import AgentState
 
@@ -56,8 +57,13 @@ def main(argv: list[str] | None = None) -> int:
         default=os.getenv("LLM_PROVIDER", "groq"),
         help="Primary LLM provider (default: groq)",
     )
-    parser.add_argument("--db-path", type=Path, default=None,
-                        help="Path to the SQLite database")
+    parser.add_argument("--db-path", type=str, default=None,
+                        help="SQLite path or SQLAlchemy URL "
+                             "(e.g. postgresql+psycopg2://user:pass@host/db)")
+    parser.add_argument("--allow-writes", action="store_true",
+                        help="Allow the agent to propose INSERT/UPDATE/DELETE "
+                             "on whitelisted targets (still requires "
+                             "interactive confirmation)")
     parser.add_argument("--max-retries", type=int, default=3,
                         help="Max self-healing retries (0-3, default: 3)")
     parser.add_argument("--verbose", "-v", action="store_true",
@@ -69,14 +75,15 @@ def main(argv: list[str] | None = None) -> int:
         format="%(levelname)s %(name)s: %(message)s",
     )
 
-    db_path = resolve_db_path(args.db_path)
-    if not db_path.exists():
-        print(f"Error: database not found at {db_path}")
+    target = resolve_target(args.db_path)
+    if target.kind == "sqlite" and not Path(target.location).exists():
+        print(f"Error: database not found at {target.location}")
         print("Generate it first with: python data/seed_db.py")
         return 2
 
     print(f"Question : {args.query}")
-    print(f"Database : {db_path}")
+    print(f"Database : {target.location} ({target.kind})")
+    print(f"RW policy : {'whitelisted' if target.rw_allowed else 'read-only'}")
     print(f"Provider : {args.provider} (fallback enabled)")
     print()
 
@@ -84,9 +91,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         state = run_agent(
             args.query,
-            db_path=db_path,
+            db_spec=target.spec,
             provider=args.provider,
             max_retries=max(0, min(args.max_retries, 3)),
+            allow_writes=args.allow_writes,
         )
     except Exception as exc:
         print(f"Error: {exc}")
@@ -102,6 +110,25 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Self-healed   : {'yes' if state.get('healed') else 'no'}")
 
     status = state.get("execution_status")
+    if status == "pending_write":
+        pending = state.get("pending_write") or {}
+        print("Status        : awaiting write confirmation")
+        print(f"Proposed SQL  : {pending.get('sql')}")
+        print(f"Target        : {target.location} (whitelisted)")
+        answer = input("Execute this write? [y/N] ").strip().lower()
+        if answer == "y":
+            try:
+                update = confirm_pending_write(state)
+                state.update(update)
+                status = "success"
+                print("Write executed.")
+                _print_results(state)
+            except Exception as exc:
+                print(f"Write failed: {exc}")
+                return 1
+        else:
+            print("Write cancelled.")
+            return 0
     if status == "success":
         print("Status        : success")
         print()

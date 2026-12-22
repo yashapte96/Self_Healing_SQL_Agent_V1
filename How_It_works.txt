@@ -65,6 +65,18 @@ customer_name") as feedback. The retry prompt explicitly asks for a
 graph keeps the full attempt_history so every generation and execution
 outcome is auditable.
 
+MULTI-ENGINE & WRITES
+---------------------
+- src/db.py resolves any spec containing "://" as a SQLAlchemy URL
+  (PostgreSQL, MySQL, ...) and everything else as a SQLite file.
+- GenericBackend enforces read-only at the app layer (single-statement,
+  keyword filter, SET TRANSACTION READ ONLY where supported). For hard
+  guarantees on remote DBs, connect with a SELECT-only role.
+- Writes (INSERT/UPDATE/DELETE) are possible ONLY when the target is in
+  RW_ALLOWED_TARGETS, the run used --allow-writes / the UI checkbox, AND
+  a human confirms the exact SQL (CLI prompt / UI button ->
+  confirm_pending_write()). DDL is banned everywhere.
+
 SECURITY MODEL (defense in depth)
 ---------------------------------
 Layer 1: keyword/statement-shape pre-filter (necessary but NOT sufficient).
@@ -90,7 +102,11 @@ LLM_TIMEOUT_SECONDS     per-request timeout (default 60)
 MAX_RETRIES             healing retries, capped at 3
 MAX_RESULT_ROWS         result cap (default 200)
 QUERY_TIMEOUT_SECONDS   per-query execution timeout (default 10)
-DATABASE_PATH           DB location (default data/enterprise.db)
+DATABASE_PATH           SQLite path or SQLAlchemy URL
+                        (postgresql+psycopg2://..., mysql+pymysql://...)
+RW_ALLOWED_TARGETS      comma-separated paths/URLs allowed to execute
+                        INSERT/UPDATE/DELETE (still needs confirmation)
+QUERY_TIMEOUT_SECONDS   per-query execution timeout (default 10)
 
 TESTING
 -------

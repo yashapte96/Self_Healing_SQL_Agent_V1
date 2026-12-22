@@ -1,165 +1,62 @@
 """LangGraph state machine for the self-healing SQL agent.
 
 Nodes: generate_sql -> execute_sql -> should_continue (conditional routing).
-Security is enforced by multiple independent layers; regex keyword checks are
-only a first-pass filter, never the sole boundary.
+
+Read path: SELECT/WITH only, enforced by keyword checks plus engine-level
+guardrails (SQLite authorizer / read-only transactions).
+
+Write path: INSERT/UPDATE/DELETE is allowed ONLY when (a) the target is
+whitelisted via RW_ALLOWED_TARGETS, (b) the run was started with
+allow_writes=True, and (c) a human confirmed the exact SQL. Writes never
+auto-execute; they park in ``pending_write`` until confirm_pending_write()
+is called. DDL is never permitted anywhere.
 """
 
 from __future__ import annotations
 
 import logging
 import os
-import re
-import sqlite3
-import time
 from pathlib import Path
 from typing import Any
 
 from langgraph.graph import END, StateGraph
 
+from src.db import (
+    DBTarget,
+    SecurityViolationError,
+    is_write_sql,
+    resolve_target,
+    validate_readonly_sql,
+)
 from src.llm_client import LLMClient
 from src.schemas import AgentState, AttemptRecord
 
 logger = logging.getLogger(__name__)
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_DB_PATH = REPO_ROOT / "data" / "enterprise.db"
-
-# First-pass keyword filter (NOT the security boundary - the SQLite
-# authorizer and read-only connection are the real enforcement).
-_FORBIDDEN_PATTERN = re.compile(
-    r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|UPSERT|MERGE|"
-    r"PRAGMA|ATTACH|DETACH|VACUUM|REINDEX|TRUNCATE|GRANT|REVOKE|"
-    r"BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|EXPLAIN\s+QUERY\s+PLAN)\b",
-    re.IGNORECASE,
-)
-_ALLOWED_START = re.compile(r"^\s*(SELECT|WITH)\b", re.IGNORECASE)
-
-# SQLite authorizer action codes we permit. Everything else is denied.
-_ALLOWED_AUTH_ACTIONS = {
-    sqlite3.SQLITE_SELECT,     # 21
-    sqlite3.SQLITE_READ,       # 20
-    sqlite3.SQLITE_FUNCTION,   # 31
-    sqlite3.SQLITE_RECURSIVE,  # 33
-}
-
-
-class SecurityViolationError(Exception):
-    """Raised when SQL violates the read-only policy."""
-
-
+# Backward-compatible wrappers (tests and callers import these from
+# src.graph; implementations live in src.db).
 def resolve_db_path(db_path: str | Path | None = None) -> Path:
-    """Resolve a database path relative to the repo root, never the CWD."""
-    if db_path is None:
-        env_path = os.getenv("DATABASE_PATH")
-        path = Path(env_path) if env_path else DEFAULT_DB_PATH
-    else:
-        path = Path(db_path)
-    if not path.is_absolute():
-        path = REPO_ROOT / path
-    return path.resolve()
+    """Backward-compatible helper: resolve a spec to a filesystem path.
+
+    For non-SQLite URLs the raw spec is returned as a Path (callers should
+    prefer resolve_target() for engine-aware handling).
+    """
+    target = resolve_target(db_path)
+    return Path(target.location)
 
 
 def inspect_schema(db_path: Path) -> str:
-    """Dynamically discover tables, columns, types and foreign keys."""
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    try:
-        tables = [
-            row[0]
-            for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' "
-                "AND name NOT LIKE 'sqlite_%' ORDER BY name"
-            )
-        ]
-        sections = []
-        for table in tables:
-            cols = conn.execute(f"PRAGMA table_info({table})").fetchall()
-            col_defs = ", ".join(
-                f"{c[1]} {c[2]}{' PRIMARY KEY' if c[5] else ''}" for c in cols
-            )
-            fks = conn.execute(f"PRAGMA foreign_key_list({table})").fetchall()
-            fk_defs = "; ".join(
-                f"FOREIGN KEY ({f[3]}) REFERENCES {f[2]}({f[4]})" for f in fks
-            )
-            section = f"Table {table}: {col_defs}"
-            if fk_defs:
-                section += f" | {fk_defs}"
-            sections.append(section)
-        return "\n".join(sections)
-    finally:
-        conn.close()
+    from src.db import inspect_sqlite_schema
+    return inspect_sqlite_schema(db_path)
 
 
-def _authorizer(action: int, arg1: str | None, arg2: str | None,
-                db_name: str | None, source: str | None) -> int:
-    """SQLite authorizer: whitelist-only read access."""
-    if action in _ALLOWED_AUTH_ACTIONS:
-        return sqlite3.SQLITE_OK
-    logger.warning("SQLite authorizer denied action=%s arg1=%s arg2=%s",
-                   action, arg1, arg2)
-    return sqlite3.SQLITE_DENY
+def execute_sql_safely(db_path: Path, sql: str, **kwargs: Any) -> dict[str, Any]:
+    """Backward-compatible wrapper around SQLiteBackend.execute_readonly."""
+    from src.db import SQLiteBackend
+    return SQLiteBackend(db_path).execute_readonly(sql)
 
 
-def _strip_sql(sql: str) -> str:
-    text = sql.strip()
-    if text.endswith(";"):
-        text = text[:-1].rstrip()
-    return text
-
-
-def validate_read_only_sql(sql: str) -> str:
-    """First-pass validation: single statement, SELECT/WITH only, no write keywords."""
-    cleaned = _strip_sql(sql)
-    if not cleaned:
-        raise SecurityViolationError("Empty SQL statement.")
-    if ";" in cleaned:
-        raise SecurityViolationError("Multiple SQL statements are not allowed.")
-    if not _ALLOWED_START.match(cleaned):
-        raise SecurityViolationError("Only SELECT (or WITH ... SELECT) statements are allowed.")
-    match = _FORBIDDEN_PATTERN.search(cleaned)
-    if match:
-        raise SecurityViolationError(
-            f"Forbidden keyword '{match.group(0).upper()}' - only read-only queries allowed."
-        )
-    return cleaned
-
-
-def execute_sql_safely(
-    db_path: Path,
-    sql: str,
-    *,
-    max_rows: int | None = None,
-    timeout_seconds: float | None = None,
-) -> dict[str, Any]:
-    """Execute SQL under read-only URI, authorizer, timeout and row-limit guards."""
-    cleaned = validate_read_only_sql(sql)
-    max_rows = max_rows or int(os.getenv("MAX_RESULT_ROWS", "200"))
-    timeout = timeout_seconds or float(os.getenv("QUERY_TIMEOUT_SECONDS", "10"))
-
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, check_same_thread=False)
-    conn.set_authorizer(_authorizer)
-    start = time.monotonic()
-
-    def _progress() -> int:
-        # Abort the query if it exceeds the configured wall-clock timeout.
-        return 1 if (time.monotonic() - start) > timeout else 0
-
-    conn.set_progress_handler(_progress, 1000)
-    try:
-        cursor = conn.execute(cleaned)
-        columns = [d[0] for d in cursor.description or []]
-        rows = cursor.fetchmany(max_rows + 1)
-        truncated = len(rows) > max_rows
-        rows = rows[:max_rows]
-        return {
-            "columns": columns,
-            "rows": [list(r) for r in rows],
-            "row_count": len(rows),
-            "truncated": truncated,
-        }
-    finally:
-        conn.set_progress_handler(None, 0)
-        conn.close()
+validate_read_only_sql = validate_readonly_sql
 
 
 # ---------------------------------------------------------------------------
@@ -180,17 +77,19 @@ def _record_attempt(state: AgentState, *, sql: str, reasoning: str = "",
     }
 
 
-def generate_sql_node(state: AgentState, llm: LLMClient, db_path: Path) -> dict[str, Any]:
+def generate_sql_node(state: AgentState, llm: LLMClient, target: DBTarget) -> dict[str, Any]:
     """Node 1: inspect schema, call LLM, record SQL + provider metadata."""
     question = state["user_question"]
     schema = state.get("database_schema")
     if not schema:
-        schema = inspect_schema(db_path)
+        schema = target.backend.inspect_schema()
+    write_mode = bool(state.get("allow_writes")) and target.rw_allowed
     result = llm.generate(
         question,
         schema,
         previous_sql=state.get("generated_sql"),
         error_message=state.get("error_message"),
+        write_mode=write_mode,
     )
     history = list(state.get("attempt_history", []))
     history.append(_record_attempt(
@@ -206,6 +105,7 @@ def generate_sql_node(state: AgentState, llm: LLMClient, db_path: Path) -> dict[
         "model_used": result.model,
         "attempt_history": history,
         "error_message": None,
+        "pending_write": None,
     }
     if state.get("attempt_history"):
         # This generation is a self-healing retry.
@@ -213,16 +113,54 @@ def generate_sql_node(state: AgentState, llm: LLMClient, db_path: Path) -> dict[
     return update
 
 
-def execute_sql_node(state: AgentState, db_path: Path) -> dict[str, Any]:
-    """Node 2: run the generated SQL under all read-only guards."""
+def execute_sql_node(state: AgentState, target: DBTarget) -> dict[str, Any]:
+    """Node 2: run the generated SQL under all policy guardrails."""
     sql = state.get("generated_sql", "")
     history = [dict(h) for h in state.get("attempt_history", [])]
-    try:
-        result = execute_sql_safely(db_path, sql)
-        if history:
-            history[-1].update(
-                row_count=result["row_count"],
+
+    # --- Write statements: whitelist + confirmation gate -------------------
+    if is_write_sql(sql):
+        if not (state.get("allow_writes") and target.rw_allowed
+                and state.get("write_confirmed")):
+            reason = (
+                "target is not whitelisted for writes"
+                if not target.rw_allowed
+                else "write not confirmed by user"
             )
+            history[-1]["error"] = f"Write blocked: {reason}"
+            return {
+                "error_message": f"Write blocked: {reason}",
+                "execution_status": "security_violation" if not target.rw_allowed
+                else "pending_write",
+                "security_violation": not target.rw_allowed,
+                "pending_write": {"sql": sql, "reason": reason},
+                "attempt_history": history,
+            }
+        try:
+            result = target.backend.execute_write(sql)
+        except Exception as exc:
+            history[-1]["error"] = str(exc)
+            return {
+                "error_message": str(exc),
+                "execution_status": "error",
+                "security_violation": False,
+                "attempt_history": history,
+            }
+        history[-1].update(row_count=result["row_count"])
+        return {
+            "query_results": result,
+            "execution_status": "success",
+            "security_violation": False,
+            "pending_write": None,
+            "attempt_history": history,
+            "healed": bool(state.get("retry_count", 0) > 0),
+        }
+
+    # --- Read statements ----------------------------------------------------
+    try:
+        result = target.backend.execute_readonly(sql)
+        if history:
+            history[-1].update(row_count=result["row_count"])
         return {
             "query_results": result,
             "execution_status": "success",
@@ -239,7 +177,7 @@ def execute_sql_node(state: AgentState, db_path: Path) -> dict[str, Any]:
             "security_violation": True,
             "attempt_history": history,
         }
-    except (sqlite3.Error, TimeoutError) as exc:
+    except Exception as exc:
         if history:
             history[-1].update(error=str(exc))
         return {
@@ -251,9 +189,9 @@ def execute_sql_node(state: AgentState, db_path: Path) -> dict[str, Any]:
 
 
 def should_continue(state: AgentState) -> str:
-    """Node 3: route to END, back to generate_sql, or terminate on failure."""
+    """Node 3: route to END, back to generate_sql, or terminate."""
     status = state.get("execution_status")
-    if status == "success":
+    if status in ("success", "pending_write"):
         return END
     if state.get("security_violation"):
         logger.warning("Terminating: security violation - no LLM bypass allowed.")
@@ -266,23 +204,24 @@ def should_continue(state: AgentState) -> str:
 
 
 def build_agent(
-    db_path: str | Path | None = None,
+    db_spec: str | Path | None = None,
     *,
     llm: LLMClient | None = None,
     max_retries: int = 3,
+    allow_writes: bool = False,
 ) -> Any:
     """Compile the LangGraph agent. `llm` can be injected for tests."""
-    path = resolve_db_path(db_path)
-    if not path.exists():
-        raise FileNotFoundError(f"Database not found: {path}")
+    target = resolve_target(db_spec)
+    if target.kind == "sqlite" and not Path(target.location).exists():
+        raise FileNotFoundError(f"Database not found: {target.location}")
     if llm is None:
         provider = os.getenv("LLM_PROVIDER", "groq")
         llm = LLMClient(primary=provider)
     max_retries = max(0, min(max_retries, 3))
 
     graph = StateGraph(AgentState)
-    graph.add_node("generate_sql", lambda s: generate_sql_node(s, llm, path))
-    graph.add_node("execute_sql", lambda s: execute_sql_node(s, path))
+    graph.add_node("generate_sql", lambda s: generate_sql_node(s, llm, target))
+    graph.add_node("execute_sql", lambda s: execute_sql_node(s, target))
     graph.set_entry_point("generate_sql")
     graph.add_edge("generate_sql", "execute_sql")
     graph.add_conditional_edges(
@@ -297,22 +236,61 @@ def run_agent(
     question: str,
     *,
     db_path: str | Path | None = None,
+    db_spec: str | Path | None = None,
     provider: str = "groq",
     max_retries: int = 3,
+    allow_writes: bool = False,
+    write_confirmed: bool = False,
     llm: LLMClient | None = None,
 ) -> AgentState:
     """Convenience wrapper: build the graph and run one question."""
+    spec = db_spec if db_spec is not None else db_path
+    target = resolve_target(spec)
     client = llm or LLMClient(primary=provider)
-    agent = build_agent(db_path, llm=client, max_retries=max_retries)
+    agent = build_agent(spec, llm=client, max_retries=max_retries,
+                        allow_writes=allow_writes)
     initial: AgentState = {
         "user_question": question,
-        "db_path": str(resolve_db_path(db_path)),
+        "db_spec": target.spec,
+        "db_kind": target.kind,
+        "db_location": target.location,
+        "rw_allowed": target.rw_allowed,
+        "allow_writes": allow_writes,
+        "write_confirmed": write_confirmed,
         "retry_count": 0,
         "max_retries": max_retries,
         "attempt_history": [],
         "execution_status": "pending",
         "security_violation": False,
         "healed": False,
+        "pending_write": None,
     }
     result: AgentState = agent.invoke(initial)
     return result
+
+
+def confirm_pending_write(state: AgentState) -> dict[str, Any]:
+    """Execute a previously parked write after explicit user confirmation.
+
+    Re-resolves the target from the stored spec so the whitelist is checked
+    again at execution time (defense against stale state).
+    """
+    pending = state.get("pending_write")
+    if not pending:
+        raise ValueError("No pending write to confirm.")
+    target = resolve_target(state.get("db_spec"))
+    if not target.rw_allowed:
+        raise SecurityViolationError(
+            "Target is not whitelisted for writes (RW_ALLOWED_TARGETS)."
+        )
+    result = target.backend.execute_write(pending["sql"])
+    history = [dict(h) for h in state.get("attempt_history", [])]
+    if history:
+        history[-1].update(row_count=result["row_count"], error=None)
+    return {
+        "query_results": result,
+        "execution_status": "success",
+        "pending_write": None,
+        "attempt_history": history,
+        "write_confirmed": True,
+    }

@@ -121,6 +121,24 @@ Defense in depth — no single layer is trusted alone:
 Security violations terminate the graph immediately — the LLM is never
 asked to "bypass" a policy violation, only to fix genuine execution errors.
 
+## Multi-Engine & Write Support
+
+The agent accepts either a **SQLite file path** or a **SQLAlchemy
+connection URL** (PostgreSQL, MySQL, etc. — install the matching DBAPI
+driver, e.g. `psycopg2-binary`):
+
+```
+--db-path postgresql+psycopg2://user:pass@host:5432/mydb
+```
+
+**Read/write policy:** every target is read-only by default. Targets listed
+in `RW_ALLOWED_TARGETS` (comma-separated paths/URLs) may execute
+`INSERT`/`UPDATE`/`DELETE` — but only after the human explicitly confirms
+the exact SQL (interactive prompt in the CLI, Confirm button in the UI).
+DDL (`DROP`, `ALTER`, `CREATE`, …) is never permitted on any target. For
+remote engines, read-only is enforced at the application layer; use a
+SELECT-only database role for hard guarantees.
+
 ## Repository Structure
 
 ```
@@ -135,6 +153,7 @@ self-healing-sql-agent/
 │   └── enterprise.db       # generated (git-ignored)
 ├── src/
 │   ├── __init__.py
+│   ├── db.py               # DB backends (SQLite + SQLAlchemy), RW whitelist
 │   ├── llm_client.py       # provider abstraction + fallback
 │   ├── schemas.py          # Pydantic models + AgentState
 │   ├── graph.py            # LangGraph state machine + SQL guardrails

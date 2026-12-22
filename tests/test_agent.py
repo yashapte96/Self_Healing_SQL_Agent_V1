@@ -6,6 +6,7 @@ All LLM calls are mocked - no real API keys or network access required.
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -51,7 +52,8 @@ class FakeLLM:
 
     def generate(self, user_question: str, database_schema: str, *,
                  previous_sql: str | None = None,
-                 error_message: str | None = None) -> GenerationResult:
+                 error_message: str | None = None,
+                 write_mode: bool = False) -> GenerationResult:
         self.calls.append({
             "question": user_question,
             "schema": database_schema,
@@ -338,3 +340,103 @@ def test_resolve_db_path_relative_to_repo() -> None:
     p = resolve_db_path("data/enterprise.db")
     assert p.is_absolute()
     assert p.name == "enterprise.db"
+
+
+# ---------------------------------------------------------------------------
+# Write gating & multi-engine support
+# ---------------------------------------------------------------------------
+
+def test_write_blocked_on_non_whitelisted_db(db_path: Path) -> None:
+    llm = FakeLLM([_resp("DELETE FROM orders WHERE order_id = 1")])
+    state = run_agent("delete order 1", db_path=db_path, llm=llm,
+                      allow_writes=True)
+    assert state["execution_status"] == "security_violation"
+    assert state["security_violation"] is True
+    # Confirm the row still exists.
+    conn = sqlite3.connect(db_path)
+    assert conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 140
+    conn.close()
+
+
+def test_write_pending_confirmation_on_whitelisted_db(
+    db_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RW_ALLOWED_TARGETS", str(db_path.resolve()))
+    llm = FakeLLM([_resp("UPDATE orders SET notes = 'x' WHERE order_id = 1")])
+    state = run_agent("annotate order 1", db_path=db_path, llm=llm,
+                      allow_writes=True)
+    assert state["execution_status"] == "pending_write"
+    assert state["pending_write"]["sql"].startswith("UPDATE")
+    # Nothing executed yet.
+    conn = sqlite3.connect(db_path)
+    assert conn.execute(
+        "SELECT notes FROM orders WHERE order_id = 1").fetchone()[0] is None
+    conn.close()
+
+
+def test_confirm_pending_write_executes(
+    db_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.graph import confirm_pending_write
+
+    monkeypatch.setenv("RW_ALLOWED_TARGETS", str(db_path.resolve()))
+    llm = FakeLLM([_resp("UPDATE orders SET notes = 'x' WHERE order_id = 1")])
+    state = run_agent("annotate order 1", db_path=db_path, llm=llm,
+                      allow_writes=True)
+    update = confirm_pending_write(state)
+    assert update["execution_status"] == "success"
+    conn = sqlite3.connect(db_path)
+    assert conn.execute(
+        "SELECT notes FROM orders WHERE order_id = 1").fetchone()[0] == "x"
+    conn.close()
+
+
+def test_ddl_never_allowed_even_whitelisted(
+    db_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RW_ALLOWED_TARGETS", str(db_path.resolve()))
+    llm = FakeLLM([_resp("DROP TABLE orders")])
+    state = run_agent("drop orders", db_path=db_path, llm=llm,
+                      allow_writes=True)
+    assert state["execution_status"] == "security_violation"
+
+
+def test_write_mode_flag_reaches_llm(
+    db_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict[str, Any] = {}
+
+    class SpyLLM(FakeLLM):
+        def generate(self, *a: Any, **kw: Any) -> GenerationResult:
+            seen.update(kw)
+            return super().generate(*a, **kw)
+
+    monkeypatch.setenv("RW_ALLOWED_TARGETS", str(db_path.resolve()))
+    llm = SpyLLM([_resp("SELECT COUNT(*) AS n FROM orders")])
+    run_agent("count", db_path=db_path, llm=llm, allow_writes=True)
+    assert seen.get("write_mode") is True
+
+
+def test_generic_backend_sqlite_url(db_path: Path) -> None:
+    """GenericBackend works through SQLAlchemy (sqlite dialect here)."""
+    from src.db import GenericBackend
+
+    url = f"sqlite:///{db_path.as_posix()}"
+    backend = GenericBackend(url)
+    schema = backend.inspect_schema()
+    assert "Table orders:" in schema
+    result = backend.execute_readonly("SELECT COUNT(*) AS n FROM orders")
+    assert result["rows"] == [[140]]
+    with pytest.raises(SecurityViolationError):
+        backend.execute_readonly("DELETE FROM orders")
+
+
+def test_resolve_target_whitelist(db_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.db import resolve_target
+
+    monkeypatch.setenv("RW_ALLOWED_TARGETS", str(db_path.resolve()))
+    target = resolve_target(str(db_path))
+    assert target.kind == "sqlite"
+    assert target.rw_allowed is True
+    target2 = resolve_target("data/enterprise.db")
+    assert target2.rw_allowed is False

@@ -1,0 +1,405 @@
+"""Pluggable database backends with per-target read/write policy.
+
+Two backends are provided:
+
+- ``SQLiteBackend``: native sqlite3 with read-only URI, authorizer
+  callback, progress-handler timeout and row cap (the strongest guards).
+- ``GenericBackend``: SQLAlchemy-based backend for PostgreSQL, MySQL and
+  other engines. Read-only is enforced at the application layer
+  (single-statement check, keyword filter, ``SET TRANSACTION READ ONLY``
+  where supported). For hard guarantees on remote engines, connect with a
+  database role that only has SELECT privileges.
+
+Write policy: a target may execute INSERT/UPDATE/DELETE only when it is
+explicitly whitelisted (``RW_ALLOWED_TARGETS`` env var, comma-separated,
+matched against the normalized path or URL) AND the caller passes a
+confirmation token. DDL is never permitted.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import sqlite3
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_SQLITE_PATH = REPO_ROOT / "data" / "enterprise.db"
+
+# ---------------------------------------------------------------------------
+# SQL classification & validation helpers (shared by all backends)
+# ---------------------------------------------------------------------------
+
+_WRITE_START = re.compile(r"^\s*(INSERT|UPDATE|DELETE)\b", re.IGNORECASE)
+_SELECT_START = re.compile(r"^\s*(SELECT|WITH)\b", re.IGNORECASE)
+
+# DML keywords - forbidden in read-only statements anywhere in the text.
+_DML_FORBIDDEN = re.compile(r"\b(INSERT|UPDATE|DELETE|REPLACE|UPSERT|MERGE)\b",
+                            re.IGNORECASE)
+
+# Keywords forbidden in EVERY statement, read or write (DDL / session control).
+_ALWAYS_FORBIDDEN = re.compile(
+    r"\b(DROP|ALTER|CREATE|PRAGMA|ATTACH|DETACH|VACUUM|REINDEX|TRUNCATE|"
+    r"GRANT|REVOKE|BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE)\b",
+    re.IGNORECASE,
+)
+
+
+class SecurityViolationError(Exception):
+    """Raised when SQL violates the database security policy."""
+
+
+def strip_sql(sql: str) -> str:
+    text = sql.strip()
+    if text.endswith(";"):
+        text = text[:-1].rstrip()
+    return text
+
+
+def is_write_sql(sql: str) -> bool:
+    """True for single-statement INSERT/UPDATE/DELETE."""
+    return bool(_WRITE_START.match(strip_sql(sql)))
+
+
+def is_read_sql(sql: str) -> bool:
+    return bool(_SELECT_START.match(strip_sql(sql)))
+
+
+def check_single_statement(sql: str) -> str:
+    cleaned = strip_sql(sql)
+    if not cleaned:
+        raise SecurityViolationError("Empty SQL statement.")
+    if ";" in cleaned:
+        raise SecurityViolationError("Multiple SQL statements are not allowed.")
+    return cleaned
+
+
+def forbid_dangerous_keywords(sql: str) -> str:
+    match = _ALWAYS_FORBIDDEN.search(sql)
+    if match:
+        raise SecurityViolationError(
+            f"Forbidden keyword '{match.group(0).upper()}' - not permitted."
+        )
+    return sql
+
+
+def validate_readonly_sql(sql: str) -> str:
+    """Validate a read-only statement: single SELECT/WITH, no DML/DDL."""
+    cleaned = check_single_statement(sql)
+    if not is_read_sql(cleaned):
+        raise SecurityViolationError(
+            "Only SELECT (or WITH ... SELECT) statements are allowed."
+        )
+    forbid_dangerous_keywords(cleaned)
+    match = _DML_FORBIDDEN.search(cleaned)
+    if match:
+        raise SecurityViolationError(
+            f"Forbidden keyword '{match.group(0).upper()}' - read-only queries only."
+        )
+    return cleaned
+
+
+def validate_write_sql(sql: str) -> str:
+    """Validate a single INSERT/UPDATE/DELETE for a whitelisted target."""
+    cleaned = check_single_statement(sql)
+    if not is_write_sql(cleaned):
+        raise SecurityViolationError(
+            "Only INSERT, UPDATE or DELETE statements are allowed as writes."
+        )
+    return forbid_dangerous_keywords(cleaned)
+
+
+# ---------------------------------------------------------------------------
+# SQLite schema inspection (moved here so db.py has no dependency on graph.py)
+# ---------------------------------------------------------------------------
+
+def inspect_sqlite_schema(db_path: Path) -> str:
+    """Dynamically discover tables, columns, types and foreign keys."""
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        tables = [
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            )
+        ]
+        sections = []
+        for table in tables:
+            cols = conn.execute(f"PRAGMA table_info({table})").fetchall()
+            col_defs = ", ".join(
+                f"{c[1]} {c[2]}{' PRIMARY KEY' if c[5] else ''}" for c in cols
+            )
+            fks = conn.execute(f"PRAGMA foreign_key_list({table})").fetchall()
+            fk_defs = "; ".join(
+                f"FOREIGN KEY ({f[3]}) REFERENCES {f[2]}({f[4]})" for f in fks
+            )
+            section = f"Table {table}: {col_defs}"
+            if fk_defs:
+                section += f" | {fk_defs}"
+            sections.append(section)
+        return "\n".join(sections)
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Target resolution & whitelist
+# ---------------------------------------------------------------------------
+
+@dataclass
+class DBTarget:
+    """A resolved database target with its write policy."""
+
+    spec: str                     # raw user input (path or URL)
+    kind: str                     # "sqlite" | "generic"
+    location: str                 # normalized path or URL for whitelist match
+    backend: BaseBackend
+
+    @property
+    def rw_allowed(self) -> bool:
+        whitelist = {
+            item.strip()
+            for item in os.getenv("RW_ALLOWED_TARGETS", "").split(",")
+            if item.strip()
+        }
+        return self.location in whitelist or self.spec in whitelist
+
+
+def _normalize_location(spec: str) -> tuple[str, str]:
+    """Return (kind, normalized_location). sqlite paths vs URLs."""
+    if "://" in spec:
+        return "generic", spec
+    path = Path(spec)
+    if not path.is_absolute():
+        path = REPO_ROOT / path
+    return "sqlite", str(path.resolve())
+
+
+def make_backend(kind: str, location: str) -> BaseBackend:
+    if kind == "sqlite":
+        return SQLiteBackend(Path(location))
+    return GenericBackend(location)
+
+
+def resolve_target(spec: str | Path | None = None) -> DBTarget:
+    """Resolve a user-supplied path/URL into a backend + write policy."""
+    if spec is None:
+        spec = os.getenv("DATABASE_PATH", str(DEFAULT_SQLITE_PATH))
+    spec_str = str(spec)
+    kind, location = _normalize_location(spec_str)
+    return DBTarget(
+        spec=spec_str, kind=kind, location=location,
+        backend=make_backend(kind, location),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Backends
+# ---------------------------------------------------------------------------
+
+class BaseBackend:
+    """Interface every database backend must implement."""
+
+    def inspect_schema(self) -> str:
+        raise NotImplementedError
+
+    def execute_readonly(self, sql: str) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def execute_write(self, sql: str) -> dict[str, Any]:
+        raise NotImplementedError
+
+
+# --- SQLite backend --------------------------------------------------------
+
+_ALLOWED_AUTH_ACTIONS = {
+    sqlite3.SQLITE_SELECT,
+    sqlite3.SQLITE_READ,
+    sqlite3.SQLITE_FUNCTION,
+    sqlite3.SQLITE_RECURSIVE,
+}
+_ALLOWED_WRITE_AUTH_ACTIONS = _ALLOWED_AUTH_ACTIONS | {
+    sqlite3.SQLITE_INSERT,
+    sqlite3.SQLITE_UPDATE,
+    sqlite3.SQLITE_DELETE,
+    sqlite3.SQLITE_TRANSACTION,
+}
+
+
+def _readonly_authorizer(action: int, *_: Any) -> int:
+    return sqlite3.SQLITE_OK if action in _ALLOWED_AUTH_ACTIONS else sqlite3.SQLITE_DENY
+
+
+def _write_authorizer(action: int, *_: Any) -> int:
+    return (
+        sqlite3.SQLITE_OK
+        if action in _ALLOWED_WRITE_AUTH_ACTIONS
+        else sqlite3.SQLITE_DENY
+    )
+
+
+class SQLiteBackend(BaseBackend):
+    """sqlite3 backend with URI read-only mode and authorizer guardrails."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def inspect_schema(self) -> str:
+        return inspect_sqlite_schema(self.path)
+
+    def execute_readonly(self, sql: str) -> dict[str, Any]:
+        cleaned = validate_readonly_sql(sql)
+        max_rows = int(os.getenv("MAX_RESULT_ROWS", "200"))
+        timeout = float(os.getenv("QUERY_TIMEOUT_SECONDS", "10"))
+
+        conn = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True,
+                               check_same_thread=False)
+        conn.set_authorizer(_readonly_authorizer)
+        start = time.monotonic()
+
+        def _progress() -> int:
+            # Abort the query if it exceeds the configured wall-clock timeout.
+            return 1 if (time.monotonic() - start) > timeout else 0
+
+        conn.set_progress_handler(_progress, 1000)
+        try:
+            cursor = conn.execute(cleaned)
+            columns = [d[0] for d in cursor.description or []]
+            rows = cursor.fetchmany(max_rows + 1)
+            truncated = len(rows) > max_rows
+            rows = rows[:max_rows]
+            return {
+                "columns": columns,
+                "rows": [list(r) for r in rows],
+                "row_count": len(rows),
+                "truncated": truncated,
+            }
+        finally:
+            conn.set_progress_handler(None, 0)
+            conn.close()
+
+    def execute_write(self, sql: str) -> dict[str, Any]:
+        cleaned = validate_write_sql(sql)
+        conn = sqlite3.connect(str(self.path))
+        conn.set_authorizer(_write_authorizer)
+        try:
+            cur = conn.execute(cleaned)
+            conn.commit()
+            return {
+                "columns": [],
+                "rows": [],
+                "row_count": cur.rowcount if cur.rowcount >= 0 else 0,
+                "truncated": False,
+                "write": True,
+            }
+        finally:
+            conn.close()
+
+
+# --- Generic SQLAlchemy backend --------------------------------------------
+
+class GenericBackend(BaseBackend):
+    """SQLAlchemy backend for PostgreSQL, MySQL, etc.
+
+    Requires the appropriate DBAPI driver (e.g. psycopg2, pymysql) to be
+    installed separately. Read-only enforcement is best-effort at the
+    application layer; use a SELECT-only DB role for hard guarantees.
+    """
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+        self._engine = None
+
+    def _get_engine(self):
+        if self._engine is None:
+            try:
+                from sqlalchemy import create_engine
+            except ImportError as exc:  # pragma: no cover
+                raise RuntimeError(
+                    "SQLAlchemy is required for non-SQLite databases. "
+                    "Install it: pip install sqlalchemy"
+                ) from exc
+            self._engine = create_engine(self.url, pool_pre_ping=True)
+        return self._engine
+
+    def inspect_schema(self) -> str:
+        from sqlalchemy import inspect
+        engine = self._get_engine()
+        insp = inspect(engine)
+        sections = []
+        for table in insp.get_table_names():
+            cols = insp.get_columns(table)
+            col_defs = ", ".join(
+                f"{c['name']} {c.get('type')}" for c in cols
+            )
+            fks = insp.get_foreign_keys(table)
+            fk_defs = "; ".join(
+                f"FOREIGN KEY ({', '.join(f['constrained_columns'])}) "
+                f"REFERENCES {f['referred_table']}"
+                for f in fks
+            )
+            section = f"Table {table}: {col_defs}"
+            if fk_defs:
+                section += f" | {fk_defs}"
+            sections.append(section)
+        return "\n".join(sections)
+
+    @staticmethod
+    def _max_rows() -> int:
+        return int(os.getenv("MAX_RESULT_ROWS", "200"))
+
+    @staticmethod
+    def _try_readonly_transaction(conn) -> None:
+        """Best-effort read-only transaction for common engines."""
+        for stmt in (
+            "SET TRANSACTION READ ONLY",
+            "SET SESSION TRANSACTION READ ONLY",
+            "START TRANSACTION READ ONLY",
+        ):
+            try:
+                conn.exec_driver_sql(stmt)
+                return
+            except Exception:
+                continue
+
+    def execute_readonly(self, sql: str) -> dict[str, Any]:
+        cleaned = validate_readonly_sql(sql)
+        max_rows = self._max_rows()
+        engine = self._get_engine()
+        with engine.connect() as conn:
+            self._try_readonly_transaction(conn)
+            result = conn.exec_driver_sql(cleaned)
+            columns = list(result.keys())
+            rows = [list(r) for r in result.fetchmany(max_rows + 1)]
+            truncated = len(rows) > max_rows
+            rows = rows[:max_rows]
+            return {
+                "columns": columns,
+                "rows": rows,
+                "row_count": len(rows),
+                "truncated": truncated,
+            }
+
+    def execute_write(self, sql: str) -> dict[str, Any]:
+        cleaned = validate_write_sql(sql)
+        engine = self._get_engine()
+        with engine.begin() as conn:
+            result = conn.exec_driver_sql(cleaned)
+            try:
+                rowcount = result.rowcount
+            except Exception:
+                rowcount = -1
+        return {
+            "columns": [],
+            "rows": [],
+            "row_count": rowcount if rowcount >= 0 else 0,
+            "truncated": False,
+            "write": True,
+        }

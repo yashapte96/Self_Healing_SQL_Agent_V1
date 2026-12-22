@@ -100,6 +100,14 @@ RETRYABLE_ERRORS = (
     APITimeoutError,         # request timeouts
 )
 
+WRITE_MODE_INSTRUCTIONS = (
+    "WRITE MODE ACTIVE: the target database is whitelisted for writes. If "
+    "the question requires modifying data, output a SINGLE INSERT, UPDATE "
+    "or DELETE statement in sql_query. Otherwise output a SELECT as usual. "
+    "Never output DROP, ALTER, CREATE, TRUNCATE or any DDL. The statement "
+    "will require explicit human confirmation before it executes."
+)
+
 SYSTEM_PROMPT = (
     "You are an expert SQLite query generator. Given a database schema and a "
     "natural-language question, respond with ONLY a JSON object containing "
@@ -182,12 +190,15 @@ class LLMClient:
     # ------------------------------------------------------------------
     def build_prompt(self, user_question: str, database_schema: str, *,
                      previous_sql: str | None = None,
-                     error_message: str | None = None) -> str:
+                     error_message: str | None = None,
+                     write_mode: bool = False) -> str:
         """Build the user prompt, including repair context on retries."""
         parts = [
             "Database schema:\n" + database_schema,
             f"Question: {user_question}",
         ]
+        if write_mode:
+            parts.append(WRITE_MODE_INSTRUCTIONS)
         if previous_sql is not None and error_message:
             parts += [
                 "A previous attempt produced this SQL:",
@@ -205,11 +216,13 @@ class LLMClient:
         *,
         previous_sql: str | None = None,
         error_message: str | None = None,
+        write_mode: bool = False,
     ) -> GenerationResult:
         """Generate a validated SQLGenerationResponse, falling back on retryable errors."""
         prompt = self.build_prompt(
             user_question, database_schema,
             previous_sql=previous_sql, error_message=error_message,
+            write_mode=write_mode,
         )
         errors: list[str] = []
         for provider_name in self._provider_order():

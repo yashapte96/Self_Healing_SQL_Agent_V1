@@ -55,13 +55,23 @@ class AgentState(TypedDict, total=False):
     user_question: str
     database_schema: str
     db_path: str
+    db_spec: str
+    db_kind: str
+    db_location: str
+    rw_allowed: bool
+    allow_writes: bool
+    write_confirmed: bool
+    pending_write: dict[str, Any] | None
     generated_sql: str
     reasoning: str
     tables_used: list[str]
     error_message: str | None
     retry_count: int
     query_results: dict[str, Any] | None
-    execution_status: Literal["pending", "success", "error", "security_violation", "failed"]
+    execution_status: Literal[
+        "pending", "success", "error", "security_violation", "failed",
+        "pending_write",
+    ]
     provider_used: str | None
     model_used: str | None
     attempt_history: list[AttemptRecord]

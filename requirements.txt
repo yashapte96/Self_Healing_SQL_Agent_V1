@@ -6,3 +6,4 @@ python-dotenv==1.2.4
 pytest==9.2.0
 ruff==0.17.8
 streamlit==1.69.0
+sqlalchemy==2.0.59

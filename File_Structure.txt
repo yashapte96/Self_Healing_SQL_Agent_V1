@@ -39,12 +39,17 @@ src/                    The agent package (imported as `src.*`)
                         Groq + Hugging Face providers, env-based credentials,
                         retryable-error fallback, structured JSON parsing,
                         provider/model metadata, secret-free errors.
+    db.py               Pluggable DB backends: SQLiteBackend (authorizer,
+                        timeout, row cap) and GenericBackend (SQLAlchemy
+                        for Postgres/MySQL). Schema inspection, SQL
+                        validation, RW_ALLOWED_TARGETS whitelist.
     graph.py            LangGraph state machine: generate_sql ->
                         execute_sql -> should_continue. Schema discovery,
                         read-only URI, authorizer, timeout, row cap,
                         retry/healing logic, attempt history.
     main.py             CLI entry point (python -m src.main). Flags:
-                        --query (required), --provider, --db-path,
+                        --query (required), --provider, --db-path (file
+                        path or SQLAlchemy URL), --allow-writes,
                         --max-retries, --verbose. Prints SQL, reasoning,
                         attempts, healed flag, result table, latency.
 
