@@ -202,6 +202,8 @@ huggingface`, `-v` for debug logs.
 ### Web UI (Streamlit)
 
 ```bash
+python app.py
+# or equivalently:
 streamlit run ui/app.py
 ```
 
