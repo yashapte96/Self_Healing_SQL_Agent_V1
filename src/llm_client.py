@@ -81,7 +81,7 @@ PROVIDERS: dict[str, ProviderConfig] = {
         base_url=GROQ_BASE_URL,
         api_key_env="GROQ_API_KEY",
         model_env="GROQ_MODEL",
-        default_model="llama-3.3-70b-versatile",
+        default_model="openai/gpt-oss-120b",
     ),
     "huggingface": ProviderConfig(
         name="huggingface",

@@ -67,7 +67,7 @@ All inference happens on cloud-hosted **open-source** models behind
 OpenAI-compatible endpoints:
 
 - **Primary — Groq** (`https://api.groq.com/openai/v1`, default
-  `llama-3.3-70b-versatile`, key: `GROQ_API_KEY`)
+  `openai/gpt-oss-120b`, key: `GROQ_API_KEY`)
 - **Fallback — Hugging Face router** (`https://router.huggingface.co/v1`,
   default `deepseek-ai/DeepSeek-V3-0324`, key: `HF_TOKEN`)
 

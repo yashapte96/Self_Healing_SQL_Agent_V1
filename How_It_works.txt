@@ -95,7 +95,7 @@ fast so you don't silently burn quota on a misconfiguration.
 CONFIGURATION (environment variables / .env)
 --------------------------------------------
 GROQ_API_KEY            primary provider key (required for --provider groq)
-GROQ_MODEL              override default llama-3.3-70b-versatile
+GROQ_MODEL              override default openai/gpt-oss-120b
 HF_TOKEN                fallback provider key
 HF_MODEL                override default deepseek-ai/DeepSeek-V3-0324
 LLM_TIMEOUT_SECONDS     per-request timeout (default 60)
