@@ -1,0 +1,7 @@
+# Self-Healing SQL Agent - pinned dependencies
+langgraph==1.3.5
+openai==3.74.1
+pydantic==2.14.4
+python-dotenv==1.2.4
+pytest==9.2.0
+ruff==0.17.8
