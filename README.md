@@ -69,7 +69,7 @@ OpenAI-compatible endpoints:
 - **Primary — Groq** (`https://api.groq.com/openai/v1`, default
   `openai/gpt-oss-120b`, key: `GROQ_API_KEY`)
 - **Fallback — Hugging Face router** (`https://router.huggingface.co/v1`,
-  default `deepseek-ai/DeepSeek-V3-0324`, key: `HF_TOKEN`)
+  default `deepseek-ai/DeepSeek-V3.2`, key: `HF_TOKEN`)
 
 Models are overridable via `GROQ_MODEL` / `HF_MODEL` env vars. Because
 nothing runs locally, the project installs and tests with ~zero compute

@@ -216,7 +216,7 @@ def build_agent(
     if target.kind == "sqlite" and not Path(target.location).exists():
         raise FileNotFoundError(f"Database not found: {target.location}")
     if llm is None:
-        provider = os.getenv("LLM_PROVIDER", "groq")
+        provider = os.getenv("LLM_PROVIDER", "auto")
         llm = LLMClient(primary=provider)
     max_retries = max(0, min(max_retries, 3))
 
@@ -238,7 +238,7 @@ def run_agent(
     *,
     db_path: str | Path | None = None,
     db_spec: str | Path | None = None,
-    provider: str = "groq",
+    provider: str = "auto",
     max_retries: int = 3,
     allow_writes: bool = False,
     write_confirmed: bool = False,

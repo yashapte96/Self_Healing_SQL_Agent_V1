@@ -53,8 +53,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--query", required=True, help="Natural-language question")
     parser.add_argument(
         "--provider",
-        choices=sorted(PROVIDERS),
-        default=os.getenv("LLM_PROVIDER", "groq"),
+        choices=["auto", *sorted(PROVIDERS)],
+        default=os.getenv("LLM_PROVIDER", "auto"),
         help="Primary LLM provider (default: groq)",
     )
     parser.add_argument("--db-path", type=str, default=None,

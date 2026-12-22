@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -88,7 +89,7 @@ PROVIDERS: dict[str, ProviderConfig] = {
         base_url=HF_BASE_URL,
         api_key_env="HF_TOKEN",
         model_env="HF_MODEL",
-        default_model="deepseek-ai/DeepSeek-V3-0324",
+        default_model="deepseek-ai/DeepSeek-V3.2",
     ),
 }
 
@@ -140,12 +141,15 @@ class LLMClient:
 
     def __init__(
         self,
-        primary: str = "groq",
+        primary: str = "auto",
         timeout: float | None = None,
         max_retries: int = 2,
     ) -> None:
-        if primary not in PROVIDERS:
-            raise ValueError(f"Unknown provider '{primary}'. Choose from: {', '.join(PROVIDERS)}")
+        if primary != "auto" and primary not in PROVIDERS:
+            raise ValueError(
+                f"Unknown provider '{primary}'. Choose from: auto, "
+                f"{', '.join(PROVIDERS)}"
+            )
         self.primary = primary
         self.timeout = timeout if timeout is not None else float(
             os.getenv("LLM_TIMEOUT_SECONDS", "60")
@@ -229,6 +233,8 @@ class LLMClient:
             previous_sql=previous_sql, error_message=error_message,
             write_mode=write_mode, dialect=dialect,
         )
+        if self.primary == "auto":
+            return self._generate_race(prompt)
         errors: list[str] = []
         response_errors = 0
         for provider_name in self._provider_order():
@@ -276,6 +282,71 @@ class LLMClient:
         raise AllProvidersFailedError(
             "All LLM providers failed. Check your API keys, quotas and network "
             "connection, then retry. Failures: " + "; ".join(errors)
+        )
+
+    def _generate_race(self, prompt: str) -> GenerationResult:
+        """Race all configured providers in parallel; first valid wins.
+
+        Both providers are free-tier, so cost is $0 - this purely minimizes
+        latency. Providers without an API key are skipped. Any provider
+        failure (including auth) only eliminates that provider; the race is
+        lost only when every provider fails.
+        """
+        candidates = [
+            name for name in PROVIDERS
+            if os.getenv(PROVIDERS[name].api_key_env)
+        ]
+        if not candidates:
+            raise LLMError(
+                "Auto mode needs at least one provider key. Set "
+                "GROQ_API_KEY and/or HF_TOKEN."
+            )
+        # Pre-build clients so lazy init doesn't race inside threads.
+        usable = []
+        for name in candidates:
+            try:
+                self._get_client(name)
+                usable.append(name)
+            except LLMError:
+                continue
+        candidates = usable
+        if not candidates:
+            raise LLMError("No usable LLM provider credentials found.")
+
+        futures = {}
+        with ThreadPoolExecutor(max_workers=len(candidates)) as pool:
+            for name in candidates:
+                futures[pool.submit(
+                    self._generate_with_provider, name,
+                    self._model_for(name), prompt,
+                )] = name
+            pending = set(futures)
+            errors: list[str] = []
+            while pending:
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    name = futures[fut]
+                    model = self._model_for(name)
+                    try:
+                        result = fut.result()
+                    except Exception as exc:  # any failure eliminates provider
+                        logger.warning(
+                            "Provider %s failed in race: %s", name, type(exc).__name__
+                        )
+                        self.attempts.append(ProviderAttempt(
+                            provider=name, model=model, success=False,
+                            error=type(exc).__name__,
+                        ))
+                        errors.append(f"{name}: {type(exc).__name__}")
+                        continue
+                    self.attempts.append(ProviderAttempt(
+                        provider=name, model=model, success=True,
+                    ))
+                    logger.info("Race won by provider %s (%s)", name, model)
+                    return result
+        raise AllProvidersFailedError(
+            "All LLM providers failed in auto mode. Failures: "
+            + "; ".join(errors)
         )
 
     def _generate_with_provider(

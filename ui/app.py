@@ -106,7 +106,8 @@ def _render_state(state: dict[str, Any], target: DBTarget,
 # ------------------------------ Sidebar -----------------------------------
 with st.sidebar:
     st.header("Configuration")
-    provider = st.selectbox("Primary provider", sorted(PROVIDERS), index=0)
+    provider = st.selectbox("Provider", ["auto", *sorted(PROVIDERS)], index=0,
+                  help="auto races all configured providers and uses the fastest valid response")
     db_spec_input = st.text_input(
         "Database (path or connection URL)",
         value=os.getenv("DATABASE_PATH", "data/enterprise.db"),
