@@ -141,6 +141,8 @@ self-healing-sql-agent/
 │   └── main.py             # CLI
 ├── tests/
 │   └── test_agent.py       # 26 tests, fully mocked LLM
+├── ui/
+│   └── app.py              # Streamlit web UI (chat-style query runner)
 ├── pyproject.toml          # ruff + pytest config
 └── requirements.txt        # pinned deps
 ```
@@ -175,6 +177,16 @@ table and total latency.
 
 Other options: `--db-path`, `--max-retries` (0–3), `--provider
 huggingface`, `-v` for debug logs.
+
+### Web UI (Streamlit)
+
+```bash
+streamlit run ui/app.py
+```
+
+Provides a sidebar for provider/DB/retry configuration, a question box,
+and displays the generated SQL, reasoning, attempt count, self-healing
+status, an attempt-history expander and a formatted results table.
 
 ## Testing
 
