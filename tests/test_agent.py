@@ -53,7 +53,8 @@ class FakeLLM:
     def generate(self, user_question: str, database_schema: str, *,
                  previous_sql: str | None = None,
                  error_message: str | None = None,
-                 write_mode: bool = False) -> GenerationResult:
+                 write_mode: bool = False,
+                 dialect: str = "SQLite") -> GenerationResult:
         self.calls.append({
             "question": user_question,
             "schema": database_schema,
@@ -440,3 +441,59 @@ def test_resolve_target_whitelist(db_path: Path, monkeypatch: pytest.MonkeyPatch
     assert target.rw_allowed is True
     target2 = resolve_target("data/enterprise.db")
     assert target2.rw_allowed is False
+
+
+# ---------------------------------------------------------------------------
+# OLE DB / SQL Server connection strings
+# ---------------------------------------------------------------------------
+
+def test_oledb_detection() -> None:
+    from src.db import is_oledb_string
+
+    assert is_oledb_string(
+        r"Provider=SQLOLEDB.1;Data Source=HOST\INST;Initial Catalog=DB"
+    )
+    assert not is_oledb_string("data/enterprise.db")
+    assert not is_oledb_string("postgresql+psycopg2://u:p@h/db")
+
+
+def test_oledb_to_sqlalchemy_url_trusted() -> None:
+    from src.db import oledb_to_sqlalchemy_url
+
+    url = oledb_to_sqlalchemy_url(
+        "Provider=SQLOLEDB.1;Integrated Security=SSPI;"
+        "Initial Catalog=MARKETING_CALENDER;"
+        r"Data Source=DESKTOP-3MMMKTM\SQLEXPRESS"
+    )
+    assert url.startswith("mssql+pyodbc://")
+    assert "MARKETING_CALENDER" in url
+    assert "trusted_connection=yes" in url
+    assert "DESKTOP-3MMMKTM" in url
+
+
+def test_oledb_to_sqlalchemy_url_sql_auth() -> None:
+    from src.db import oledb_to_sqlalchemy_url
+
+    url = oledb_to_sqlalchemy_url(
+        "Provider=SQLOLEDB.1;Data Source=sqlhost;Initial Catalog=appdb;"
+        "User ID=sa;Password=secret"
+    )
+    assert "sa" in url and "secret" in url
+    assert "trusted_connection" not in url
+
+
+def test_oledb_missing_server_rejected() -> None:
+    from src.db import SecurityViolationError, oledb_to_sqlalchemy_url
+
+    with pytest.raises(SecurityViolationError):
+        oledb_to_sqlalchemy_url("Provider=SQLOLEDB.1;Initial Catalog=DB")
+
+
+def test_resolve_target_oledb_kind() -> None:
+    from src.db import resolve_target
+
+    target = resolve_target(
+        "Provider=SQLOLEDB.1;Integrated Security=SSPI;"
+        "Initial Catalog=DB;Data Source=HOST"
+    )
+    assert target.kind == "generic"

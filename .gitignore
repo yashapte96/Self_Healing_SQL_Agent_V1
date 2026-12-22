@@ -29,3 +29,7 @@ build/
 Thumbs.db
 .idea/
 .vscode/
+
+# Agent tool dirs (local only)
+.agents/
+.claude/

@@ -139,7 +139,8 @@ class MockLLM:
     def generate(self, user_question: str, database_schema: str, *,
                  previous_sql: str | None = None,
                  error_message: str | None = None,
-                 write_mode: bool = False) -> GenerationResult:
+                 write_mode: bool = False,
+                 dialect: str = "SQLite") -> GenerationResult:
         self._calls += 1
         # Find the question's ground truth.
         bq = next((q for q in QUESTIONS if q.question == user_question), None)

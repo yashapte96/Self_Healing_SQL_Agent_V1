@@ -109,7 +109,8 @@ WRITE_MODE_INSTRUCTIONS = (
 )
 
 SYSTEM_PROMPT = (
-    "You are an expert SQLite query generator. Given a database schema and a "
+    "You are an expert relational database query generator. Given a database "
+    "schema and a "
     "natural-language question, respond with ONLY a JSON object containing "
     'exactly these keys: "sql_query" (a single read-only SQLite SELECT '
     'statement), "reasoning" (a short explanation), and "tables_used" (a list '
@@ -191,9 +192,11 @@ class LLMClient:
     def build_prompt(self, user_question: str, database_schema: str, *,
                      previous_sql: str | None = None,
                      error_message: str | None = None,
-                     write_mode: bool = False) -> str:
+                     write_mode: bool = False,
+                     dialect: str = "SQLite") -> str:
         """Build the user prompt, including repair context on retries."""
         parts = [
+            f"Target database dialect: {dialect}",
             "Database schema:\n" + database_schema,
             f"Question: {user_question}",
         ]
@@ -217,12 +220,13 @@ class LLMClient:
         previous_sql: str | None = None,
         error_message: str | None = None,
         write_mode: bool = False,
+        dialect: str = "SQLite",
     ) -> GenerationResult:
         """Generate a validated SQLGenerationResponse, falling back on retryable errors."""
         prompt = self.build_prompt(
             user_question, database_schema,
             previous_sql=previous_sql, error_message=error_message,
-            write_mode=write_mode,
+            write_mode=write_mode, dialect=dialect,
         )
         errors: list[str] = []
         for provider_name in self._provider_order():

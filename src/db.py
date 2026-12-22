@@ -163,6 +163,23 @@ class DBTarget:
     backend: BaseBackend
 
     @property
+    def dialect(self) -> str:
+        """Human/LLM-readable SQL dialect hint for prompt construction."""
+        if self.kind == "sqlite":
+            return "SQLite"
+        url = getattr(self.backend, "url", "") or ""
+        if url.startswith("mssql"):
+            return ("SQL Server (T-SQL): use TOP instead of LIMIT, square "
+                    "brackets for identifiers, GETDATE() for current date")
+        if url.startswith("postgresql") or url.startswith("postgres"):
+            return ("PostgreSQL: use LIMIT, double-quoted identifiers, "
+                    "NOW() for current timestamp")
+        if url.startswith("mysql"):
+            return ("MySQL: use LIMIT, backticks for identifiers, "
+                    "NOW() for current timestamp")
+        return "standard SQL"
+
+    @property
     def rw_allowed(self) -> bool:
         whitelist = {
             item.strip()
@@ -170,6 +187,98 @@ class DBTarget:
             if item.strip()
         }
         return self.location in whitelist or self.spec in whitelist
+
+
+# ---------------------------------------------------------------------------
+# OLE DB / SQL Server connection-string support
+# ---------------------------------------------------------------------------
+
+def is_oledb_string(spec: str) -> bool:
+    """Detect ADO/OLE DB style strings: 'Provider=...;Data Source=...;...'"""
+    lowered = spec.lower()
+    return (
+        "://" not in spec
+        and ("provider=" in lowered or "data source=" in lowered
+             or "initial catalog=" in lowered or "server=" in lowered)
+        and ";" in spec
+    )
+
+
+def _pick_odbc_driver() -> str:
+    """Choose an installed ODBC driver for SQL Server, or a sane default."""
+    override = os.getenv("ODBC_DRIVER")
+    if override:
+        return override
+    try:
+        import pyodbc
+        drivers = pyodbc.drivers()
+    except Exception:
+        drivers = []
+    for preferred in ("ODBC Driver 18 for SQL Server",
+                      "ODBC Driver 17 for SQL Server"):
+        if preferred in drivers:
+            return preferred
+    for d in drivers:
+        if "sql server" in d.lower():
+            return d
+    return "ODBC Driver 17 for SQL Server"
+
+
+def oledb_to_sqlalchemy_url(spec: str) -> str:
+    """Convert an OLE DB connection string into a mssql+pyodbc URL.
+
+    Supports the common keys: Provider, Data Source/Server/Address,
+    Initial Catalog/Database, User ID/UID, Password/PWD, Integrated
+    Security. Only SQLOLEDB/SQLNCLI/MSOLEDBSQL providers map to SQL Server.
+    """
+    parts: dict[str, str] = {}
+    for chunk in spec.split(";"):
+        chunk = chunk.strip()
+        if not chunk or "=" not in chunk:
+            continue
+        key, _, value = chunk.partition("=")
+        parts[key.strip().lower()] = value.strip()
+
+    provider = parts.get("provider", "")
+    if provider and not any(
+        tag in provider.lower() for tag in ("sql", "msodbc", "sqloledb")
+    ):
+        raise SecurityViolationError(
+            f"Unsupported OLE DB provider '{provider}'. "
+            "Only SQL Server providers are supported."
+        )
+
+    server = (parts.get("data source") or parts.get("server")
+              or parts.get("address") or "")
+    database = parts.get("initial catalog") or parts.get("database") or ""
+    if not server:
+        raise SecurityViolationError(
+            "OLE DB string is missing Data Source/Server."
+        )
+
+    integrated = parts.get("integrated security", "").lower() in (
+        "sspi", "true", "yes", "1",
+    )
+    user = parts.get("user id") or parts.get("uid") or ""
+    password = parts.get("password") or parts.get("pwd") or ""
+
+    from sqlalchemy.engine import URL
+    query: dict[str, str] = {"driver": _pick_odbc_driver()}
+    if integrated or not user:
+        query["trusted_connection"] = "yes"
+        username = password = None
+    else:
+        username, password = user, password
+
+    url = URL.create(
+        "mssql+pyodbc",
+        username=username,
+        password=password,
+        host=server,
+        database=database or None,
+        query=query,
+    )
+    return url.render_as_string(hide_password=False)
 
 
 def _normalize_location(spec: str) -> tuple[str, str]:
@@ -193,6 +302,18 @@ def resolve_target(spec: str | Path | None = None) -> DBTarget:
     if spec is None:
         spec = os.getenv("DATABASE_PATH", str(DEFAULT_SQLITE_PATH))
     spec_str = str(spec)
+
+    # OLE DB connection strings (e.g. SQL Server) -> SQLAlchemy mssql+pyodbc.
+    if is_oledb_string(spec_str):
+        url = oledb_to_sqlalchemy_url(spec_str)
+        logger.debug("OLE DB string converted to SQLAlchemy URL")
+        # Keep the raw spec as `location` so RW_ALLOWED_TARGETS entries
+        # match exactly what the user pasted.
+        return DBTarget(
+            spec=spec_str, kind="generic", location=spec_str,
+            backend=GenericBackend(url),
+        )
+
     kind, location = _normalize_location(spec_str)
     return DBTarget(
         spec=spec_str, kind=kind, location=location,

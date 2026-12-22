@@ -90,6 +90,7 @@ def generate_sql_node(state: AgentState, llm: LLMClient, target: DBTarget) -> di
         previous_sql=state.get("generated_sql"),
         error_message=state.get("error_message"),
         write_mode=write_mode,
+        dialect=target.dialect,
     )
     history = list(state.get("attempt_history", []))
     history.append(_record_attempt(

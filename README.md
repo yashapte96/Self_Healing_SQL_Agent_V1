@@ -124,11 +124,13 @@ asked to "bypass" a policy violation, only to fix genuine execution errors.
 ## Multi-Engine & Write Support
 
 The agent accepts either a **SQLite file path** or a **SQLAlchemy
-connection URL** (PostgreSQL, MySQL, etc. — install the matching DBAPI
-driver, e.g. `psycopg2-binary`):
+connection URL** (PostgreSQL, MySQL, SQL Server, etc. — drivers are
+included in `requirements.txt`), **or a SQL Server OLE DB connection
+string** (converted automatically to `mssql+pyodbc`):
 
 ```
 --db-path postgresql+psycopg2://user:pass@host:5432/mydb
+--db-path "Provider=SQLOLEDB.1;Data Source=HOST\INSTANCE;Initial Catalog=DB;Integrated Security=SSPI"
 ```
 
 **Read/write policy:** every target is read-only by default. Targets listed
