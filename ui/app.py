@@ -114,6 +114,23 @@ with st.sidebar:
              "postgresql+psycopg2://user:pass@host/db",
     )
     max_retries = st.slider("Max healing retries", 0, 3, 3)
+    if st.button("Test connection", help="Verify the database above is reachable"):
+        spec = db_spec_input.strip() or None
+        try:
+            target = resolve_target(spec)
+            schema = target.backend.inspect_schema()
+            n_tables = sum(1 for line in schema.splitlines() if line.startswith("Table "))
+            st.session_state["conn_test"] = (
+                True,
+                f"Connected ({target.kind}, {target.dialect.split(':')[0].strip()}) "
+                f"— {n_tables} table(s) found.",
+            )
+        except Exception as exc:  # surface connection errors cleanly
+            st.session_state["conn_test"] = (False, str(exc))
+    conn_test = st.session_state.get("conn_test")
+    if conn_test:
+        ok, msg = conn_test
+        (st.success if ok else st.error)(msg)
     allow_writes = st.checkbox(
         "Allow writes on this database",
         value=False,
