@@ -135,9 +135,9 @@ with st.sidebar:
     allow_writes = st.checkbox(
         "Allow writes on this database",
         value=False,
-        help="Adds this target to the RW whitelist for this session. "
-             "INSERT/UPDATE/DELETE still require per-query confirmation. "
-             "DDL is never allowed.",
+        help="Whitelists this target for INSERT/UPDATE/DELETE/CREATE TABLE. "
+             "Every write still requires per-query confirmation. "
+             "Other DDL (DROP/ALTER) is never allowed.",
     )
     st.divider()
     st.markdown("**Providers**")

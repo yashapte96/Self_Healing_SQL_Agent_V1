@@ -103,23 +103,24 @@ RETRYABLE_ERRORS = (
 
 WRITE_MODE_INSTRUCTIONS = (
     "WRITE MODE ACTIVE: the target database is whitelisted for writes. If "
-    "the question requires modifying data, output a SINGLE INSERT, UPDATE "
-    "or DELETE statement in sql_query. Otherwise output a SELECT as usual. "
-    "Never output DROP, ALTER, CREATE, TRUNCATE or any DDL. The statement "
-    "will require explicit human confirmation before it executes."
+    "the question requires modifying data or creating a table, output a "
+    "SINGLE INSERT, UPDATE, DELETE or CREATE TABLE statement in sql_query. "
+    "Otherwise output a SELECT as usual. Never output DROP, ALTER, "
+    "TRUNCATE or any other DDL. The statement will require explicit human "
+    "confirmation before it executes."
 )
 
 SYSTEM_PROMPT = (
     "You are an expert relational database query generator. Given a database "
     "schema and a "
     "natural-language question, respond with ONLY a JSON object containing "
-    'exactly these keys: "sql_query" (a single read-only SQL statement), '
+    'exactly these keys: "sql_query" (a single SQL statement), '
     '"reasoning" (a short explanation), and "tables_used" (a non-empty list '
     "of real table names from the schema). Never output anything outside "
     "the JSON object. Never "
-    "generate INSERT, UPDATE, DELETE, DROP, ALTER, CREATE, PRAGMA, ATTACH or "
-    "any other write statement. Use only tables and columns present in the "
-    "provided schema."
+    "generate INSERT, UPDATE, DELETE, DROP, ALTER, CREATE, PRAGMA, ATTACH "
+    "or any other write statement unless WRITE MODE instructions explicitly "
+    "permit it. Use only tables and columns present in the provided schema."
 )
 
 

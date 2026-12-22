@@ -24,7 +24,7 @@ from langgraph.graph import END, StateGraph
 from src.db import (
     DBTarget,
     SecurityViolationError,
-    is_write_sql,
+    is_write_request,
     resolve_target,
     validate_readonly_sql,
 )
@@ -119,22 +119,28 @@ def execute_sql_node(state: AgentState, target: DBTarget) -> dict[str, Any]:
     sql = state.get("generated_sql", "")
     history = [dict(h) for h in state.get("attempt_history", [])]
 
-    # --- Write statements: whitelist + confirmation gate -------------------
-    if is_write_sql(sql):
-        if not (state.get("allow_writes") and target.rw_allowed
-                and state.get("write_confirmed")):
+    # --- Write statements: opt-in + whitelist + confirmation gate -----------
+    if is_write_request(sql):
+        if not state.get("allow_writes") or not target.rw_allowed:
             reason = (
-                "target is not whitelisted for writes"
-                if not target.rw_allowed
-                else "write not confirmed by user"
+                "writes not enabled for this run (--allow-writes / UI checkbox)"
+                if not state.get("allow_writes")
+                else "target is not whitelisted for writes"
             )
             history[-1]["error"] = f"Write blocked: {reason}"
             return {
                 "error_message": f"Write blocked: {reason}",
-                "execution_status": "security_violation" if not target.rw_allowed
-                else "pending_write",
-                "security_violation": not target.rw_allowed,
-                "pending_write": {"sql": sql, "reason": reason},
+                "execution_status": "security_violation",
+                "security_violation": True,
+                "attempt_history": history,
+            }
+        if not state.get("write_confirmed"):
+            history[-1]["error"] = "Write blocked: awaiting user confirmation"
+            return {
+                "error_message": "Write awaiting user confirmation",
+                "execution_status": "pending_write",
+                "security_violation": False,
+                "pending_write": {"sql": sql, "reason": "awaiting confirmation"},
                 "attempt_history": history,
             }
         try:

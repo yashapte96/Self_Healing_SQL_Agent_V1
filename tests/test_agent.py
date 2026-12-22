@@ -520,3 +520,45 @@ def test_malformed_output_falls_back_to_secondary_provider() -> None:
         result = client.generate("q", "schema")
 
     assert result.provider == "huggingface"
+
+
+def test_create_table_pending_and_confirmed(
+    db_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.graph import confirm_pending_write
+
+    monkeypatch.setenv("RW_ALLOWED_TARGETS", str(db_path.resolve()))
+    llm = FakeLLM([_resp(
+        "CREATE TABLE audit_log (id INTEGER PRIMARY KEY, note TEXT)",
+        ["audit_log"],
+    )])
+    state = run_agent("create an audit log table", db_path=db_path, llm=llm,
+                      allow_writes=True)
+    assert state["execution_status"] == "pending_write"
+    update = confirm_pending_write(state)
+    assert update["execution_status"] == "success"
+    conn = sqlite3.connect(db_path)
+    tables = {r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    assert "audit_log" in tables
+    conn.close()
+
+
+def test_write_without_allow_writes_is_violation(
+    db_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RW_ALLOWED_TARGETS", str(db_path.resolve()))
+    llm = FakeLLM([_resp("DELETE FROM orders WHERE order_id = 1")])
+    state = run_agent("delete order 1", db_path=db_path, llm=llm,
+                      allow_writes=False)
+    assert state["execution_status"] == "security_violation"
+
+
+def test_create_index_still_blocked(
+    db_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.db import SecurityViolationError, validate_write_sql
+
+    monkeypatch.setenv("RW_ALLOWED_TARGETS", str(db_path.resolve()))
+    with pytest.raises(SecurityViolationError):
+        validate_write_sql("CREATE INDEX idx_x ON orders(total_amount)")

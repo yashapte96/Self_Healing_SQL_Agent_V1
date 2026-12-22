@@ -50,6 +50,19 @@ _ALWAYS_FORBIDDEN = re.compile(
     re.IGNORECASE,
 )
 
+_CREATE_TABLE_START = re.compile(
+    r"^\s*CREATE\s+TABLE\s+(IF\s+NOT\s+EXISTS\s+)?", re.IGNORECASE
+)
+
+# For CREATE TABLE statements: same bans as _ALWAYS_FORBIDDEN, except that
+# "CREATE TABLE" itself is permitted (other CREATE variants are not).
+_CREATE_TABLE_FORBIDDEN = re.compile(
+    r"\b(DROP|ALTER|PRAGMA|ATTACH|DETACH|VACUUM|REINDEX|TRUNCATE|GRANT|"
+    r"REVOKE|BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE)\b"
+    r"|\bCREATE\s+(?!TABLE\b)",
+    re.IGNORECASE,
+)
+
 
 class SecurityViolationError(Exception):
     """Raised when SQL violates the database security policy."""
@@ -65,6 +78,16 @@ def strip_sql(sql: str) -> str:
 def is_write_sql(sql: str) -> bool:
     """True for single-statement INSERT/UPDATE/DELETE."""
     return bool(_WRITE_START.match(strip_sql(sql)))
+
+
+def is_create_table_sql(sql: str) -> bool:
+    """True for a single CREATE TABLE [IF NOT EXISTS] statement."""
+    return bool(_CREATE_TABLE_START.match(strip_sql(sql)))
+
+
+def is_write_request(sql: str) -> bool:
+    """True for any statement that mutates data or schema (DML or CREATE TABLE)."""
+    return is_write_sql(sql) or is_create_table_sql(sql)
 
 
 def is_read_sql(sql: str) -> bool:
@@ -105,12 +128,29 @@ def validate_readonly_sql(sql: str) -> str:
     return cleaned
 
 
-def validate_write_sql(sql: str) -> str:
-    """Validate a single INSERT/UPDATE/DELETE for a whitelisted target."""
+def validate_create_table_sql(sql: str) -> str:
+    """Validate a single CREATE TABLE for a whitelisted target."""
     cleaned = check_single_statement(sql)
+    if not is_create_table_sql(cleaned):
+        raise SecurityViolationError(
+            "Only CREATE TABLE statements are allowed as schema writes."
+        )
+    match = _CREATE_TABLE_FORBIDDEN.search(cleaned)
+    if match:
+        raise SecurityViolationError(
+            f"Forbidden keyword '{match.group(0).upper()}' - not permitted."
+        )
+    return cleaned
+
+
+def validate_write_sql(sql: str) -> str:
+    """Validate a write statement (DML or CREATE TABLE) for a whitelisted target."""
+    cleaned = check_single_statement(sql)
+    if is_create_table_sql(cleaned):
+        return validate_create_table_sql(cleaned)
     if not is_write_sql(cleaned):
         raise SecurityViolationError(
-            "Only INSERT, UPDATE or DELETE statements are allowed as writes."
+            "Only INSERT, UPDATE, DELETE or CREATE TABLE are allowed as writes."
         )
     return forbid_dangerous_keywords(cleaned)
 
@@ -350,6 +390,7 @@ _ALLOWED_WRITE_AUTH_ACTIONS = _ALLOWED_AUTH_ACTIONS | {
     sqlite3.SQLITE_INSERT,
     sqlite3.SQLITE_UPDATE,
     sqlite3.SQLITE_DELETE,
+    sqlite3.SQLITE_CREATE_TABLE,
     sqlite3.SQLITE_TRANSACTION,
 }
 

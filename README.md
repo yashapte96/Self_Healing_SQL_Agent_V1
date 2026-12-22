@@ -135,9 +135,10 @@ string** (converted automatically to `mssql+pyodbc`):
 
 **Read/write policy:** every target is read-only by default. Targets listed
 in `RW_ALLOWED_TARGETS` (comma-separated paths/URLs) may execute
-`INSERT`/`UPDATE`/`DELETE` — but only after the human explicitly confirms
-the exact SQL (interactive prompt in the CLI, Confirm button in the UI).
-DDL (`DROP`, `ALTER`, `CREATE`, …) is never permitted on any target. For
+`INSERT`/`UPDATE`/`DELETE`/`CREATE TABLE` — but only after the human
+explicitly confirms the exact SQL (interactive prompt in the CLI, Confirm
+button in the UI, or the "Allow writes" checkbox in the UI). All other DDL
+(`DROP`, `ALTER`, `CREATE INDEX`, …) is never permitted on any target. For
 remote engines, read-only is enforced at the application layer; use a
 SELECT-only database role for hard guarantees.
 
