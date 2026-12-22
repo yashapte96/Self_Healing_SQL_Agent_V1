@@ -322,6 +322,7 @@ class LLMClient:
                 )] = name
             pending = set(futures)
             errors: list[str] = []
+            retried: set[str] = set()
             while pending:
                 done, pending = wait(pending, return_when=FIRST_COMPLETED)
                 for fut in done:
@@ -329,6 +330,26 @@ class LLMClient:
                     model = self._model_for(name)
                     try:
                         result = fut.result()
+                    except LLMResponseError:
+                        # Malformed output is often transient - give this
+                        # provider one resubmit before eliminating it.
+                        if name not in retried:
+                            retried.add(name)
+                            new_fut = pool.submit(
+                                self._generate_with_provider, name, model, prompt,
+                            )
+                            futures[new_fut] = name
+                            pending.add(new_fut)
+                            continue
+                        logger.warning(
+                            "Provider %s failed in race: malformed output", name
+                        )
+                        self.attempts.append(ProviderAttempt(
+                            provider=name, model=model, success=False,
+                            error="LLMResponseError",
+                        ))
+                        errors.append(f"{name}: malformed response")
+                        continue
                     except Exception as exc:  # any failure eliminates provider
                         logger.warning(
                             "Provider %s failed in race: %s", name, type(exc).__name__
@@ -361,13 +382,13 @@ class LLMClient:
             completion = client.chat.completions.create(
                 model=model,
                 messages=messages,
-                temperature=0.1,
+                temperature=0.0,
                 response_format={"type": "json_object"},
             )
         except BadRequestError:
             # Some routed models reject response_format; retry without it.
             completion = client.chat.completions.create(
-                model=model, messages=messages, temperature=0.1,
+                model=model, messages=messages, temperature=0.0,
             )
         content = completion.choices[0].message.content
         if not content:
