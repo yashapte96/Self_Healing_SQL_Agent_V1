@@ -1,0 +1,286 @@
+"""Provider-independent LLM client with automatic Groq -> Hugging Face fallback.
+
+All providers expose OpenAI-compatible chat-completion APIs. Credentials are
+read exclusively from environment variables and are never logged.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+from dataclasses import dataclass, field
+from typing import Any
+
+from openai import (
+    APIConnectionError,
+    APIError,
+    APIStatusError,
+    APITimeoutError,
+    BadRequestError,
+    InternalServerError,
+    OpenAI,
+    RateLimitError,
+)
+from pydantic import ValidationError
+
+from src.schemas import SQLGenerationResponse
+
+logger = logging.getLogger(__name__)
+
+GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+HF_BASE_URL = "https://router.huggingface.co/v1"
+
+
+class LLMError(Exception):
+    """Base error for LLM client failures."""
+
+
+class LLMResponseError(LLMError):
+    """The provider returned a response that could not be parsed/validated."""
+
+
+class AllProvidersFailedError(LLMError):
+    """Every configured provider failed; message is actionable and secret-free."""
+
+
+@dataclass(frozen=True)
+class ProviderConfig:
+    """Static configuration for one OpenAI-compatible provider."""
+
+    name: str
+    base_url: str
+    api_key_env: str
+    model_env: str
+    default_model: str
+
+
+@dataclass
+class ProviderAttempt:
+    """Outcome of a single provider attempt (used for tests and logging)."""
+
+    provider: str
+    model: str
+    success: bool
+    error: str | None = None
+
+
+@dataclass
+class GenerationResult:
+    """Validated LLM output plus the provider metadata that produced it."""
+
+    response: SQLGenerationResponse
+    provider: str
+    model: str
+    attempts: list[ProviderAttempt] = field(default_factory=list)
+
+
+PROVIDERS: dict[str, ProviderConfig] = {
+    "groq": ProviderConfig(
+        name="groq",
+        base_url=GROQ_BASE_URL,
+        api_key_env="GROQ_API_KEY",
+        model_env="GROQ_MODEL",
+        default_model="llama-3.3-70b-versatile",
+    ),
+    "huggingface": ProviderConfig(
+        name="huggingface",
+        base_url=HF_BASE_URL,
+        api_key_env="HF_TOKEN",
+        model_env="HF_MODEL",
+        default_model="deepseek-ai/DeepSeek-V3-0324",
+    ),
+}
+
+# Errors that justify trying the fallback provider.
+RETRYABLE_ERRORS = (
+    RateLimitError,          # HTTP 429
+    InternalServerError,     # HTTP 5xx
+    APIConnectionError,      # network / connection failures
+    APITimeoutError,         # request timeouts
+)
+
+SYSTEM_PROMPT = (
+    "You are an expert SQLite query generator. Given a database schema and a "
+    "natural-language question, respond with ONLY a JSON object containing "
+    'exactly these keys: "sql_query" (a single read-only SQLite SELECT '
+    'statement), "reasoning" (a short explanation), and "tables_used" (a list '
+    "of table names). Never output anything outside the JSON object. Never "
+    "generate INSERT, UPDATE, DELETE, DROP, ALTER, CREATE, PRAGMA, ATTACH or "
+    "any other write statement. Use only tables and columns present in the "
+    "provided schema."
+)
+
+
+def _is_retryable(exc: Exception) -> bool:
+    """Return True for transient provider failures worth falling back on."""
+    if isinstance(exc, RETRYABLE_ERRORS):
+        return True
+    if isinstance(exc, APIStatusError):
+        return exc.status_code >= 500
+    if isinstance(exc, APIError):
+        # Some SDK versions surface 429/5xx as generic APIError.
+        status = getattr(exc, "status_code", None)
+        return status is not None and (status == 429 or status >= 500)
+    return False
+
+
+class LLMClient:
+    """Generates structured SQL responses with provider fallback."""
+
+    def __init__(
+        self,
+        primary: str = "groq",
+        timeout: float | None = None,
+        max_retries: int = 2,
+    ) -> None:
+        if primary not in PROVIDERS:
+            raise ValueError(f"Unknown provider '{primary}'. Choose from: {', '.join(PROVIDERS)}")
+        self.primary = primary
+        self.timeout = timeout if timeout is not None else float(
+            os.getenv("LLM_TIMEOUT_SECONDS", "60")
+        )
+        self.max_retries = max_retries
+        self._clients: dict[str, OpenAI] = {}
+        self.attempts: list[ProviderAttempt] = []
+
+    # ------------------------------------------------------------------
+    # Client construction
+    # ------------------------------------------------------------------
+    def _get_client(self, provider_name: str) -> OpenAI:
+        if provider_name in self._clients:
+            return self._clients[provider_name]
+        cfg = PROVIDERS[provider_name]
+        api_key = os.getenv(cfg.api_key_env)
+        if not api_key:
+            raise LLMError(
+                f"Missing API key for provider '{provider_name}'. "
+                f"Set the {cfg.api_key_env} environment variable."
+            )
+        client = OpenAI(
+            base_url=cfg.base_url,
+            api_key=api_key,
+            timeout=self.timeout,
+            max_retries=self.max_retries,
+        )
+        self._clients[provider_name] = client
+        return client
+
+    def _model_for(self, provider_name: str) -> str:
+        cfg = PROVIDERS[provider_name]
+        return os.getenv(cfg.model_env) or cfg.default_model
+
+    # ------------------------------------------------------------------
+    # Ordered provider list: primary first, the other as fallback
+    # ------------------------------------------------------------------
+    def _provider_order(self) -> list[str]:
+        others = [p for p in PROVIDERS if p != self.primary]
+        return [self.primary, *others]
+
+    # ------------------------------------------------------------------
+    # Generation
+    # ------------------------------------------------------------------
+    def build_prompt(self, user_question: str, database_schema: str, *,
+                     previous_sql: str | None = None,
+                     error_message: str | None = None) -> str:
+        """Build the user prompt, including repair context on retries."""
+        parts = [
+            "Database schema:\n" + database_schema,
+            f"Question: {user_question}",
+        ]
+        if previous_sql is not None and error_message:
+            parts += [
+                "A previous attempt produced this SQL:",
+                previous_sql,
+                f"It failed with this exact SQLite error: {error_message}",
+                "Generate a corrected query that fixes this error while still "
+                "answering the original question. Do not change the intent.",
+            ]
+        return "\n\n".join(parts)
+
+    def generate(
+        self,
+        user_question: str,
+        database_schema: str,
+        *,
+        previous_sql: str | None = None,
+        error_message: str | None = None,
+    ) -> GenerationResult:
+        """Generate a validated SQLGenerationResponse, falling back on retryable errors."""
+        prompt = self.build_prompt(
+            user_question, database_schema,
+            previous_sql=previous_sql, error_message=error_message,
+        )
+        errors: list[str] = []
+        for provider_name in self._provider_order():
+            model = self._model_for(provider_name)
+            try:
+                result = self._generate_with_provider(provider_name, model, prompt)
+                self.attempts.append(
+                    ProviderAttempt(provider=provider_name, model=model, success=True)
+                )
+                return result
+            except Exception as exc:
+                if not _is_retryable(exc):
+                    raise
+                logger.warning(
+                    "Provider %s failed with retryable error: %s",
+                    provider_name, type(exc).__name__,
+                )
+                self.attempts.append(
+                    ProviderAttempt(
+                        provider=provider_name, model=model,
+                        success=False, error=type(exc).__name__,
+                    )
+                )
+                errors.append(f"{provider_name}: {type(exc).__name__}")
+        raise AllProvidersFailedError(
+            "All LLM providers failed. Check your API keys, quotas and network "
+            "connection, then retry. Failures: " + "; ".join(errors)
+        )
+
+    def _generate_with_provider(
+        self, provider_name: str, model: str, prompt: str
+    ) -> GenerationResult:
+        client = self._get_client(provider_name)
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": prompt},
+        ]
+        try:
+            completion = client.chat.completions.create(
+                model=model,
+                messages=messages,
+                temperature=0.1,
+                response_format={"type": "json_object"},
+            )
+        except BadRequestError:
+            # Some routed models reject response_format; retry without it.
+            completion = client.chat.completions.create(
+                model=model, messages=messages, temperature=0.1,
+            )
+        content = completion.choices[0].message.content
+        if not content:
+            raise LLMResponseError("Provider returned an empty response.")
+        try:
+            data: dict[str, Any] = json.loads(self._extract_json(content))
+            parsed = SQLGenerationResponse.model_validate(data)
+        except (json.JSONDecodeError, ValidationError) as exc:
+            raise LLMResponseError(
+                f"Provider returned malformed or invalid structured output: {exc}"
+            ) from exc
+        return GenerationResult(response=parsed, provider=provider_name, model=model)
+
+    @staticmethod
+    def _extract_json(content: str) -> str:
+        """Extract a JSON object from content, tolerating markdown fences."""
+        text = content.strip()
+        if text.startswith("```"):
+            lines = text.splitlines()
+            text = "\n".join(
+                line for line in lines if not line.strip().startswith("```")
+            ).strip()
+        start, end = text.find("{"), text.rfind("}")
+        if start != -1 and end > start:
+            return text[start : end + 1]
+        return text
