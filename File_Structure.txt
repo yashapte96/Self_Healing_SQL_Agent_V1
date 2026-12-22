@@ -1,0 +1,71 @@
+================================================================================
+SELF-HEALING SQL AGENT - FILE STRUCTURE
+================================================================================
+
+REPO ROOT
+---------
+How_It_works.txt        This file's sibling: plain-English explanation of the
+                        agent loop, security layers and configuration.
+File_Structure.txt      This file: what every file/folder does.
+README.md               Recruit-facing documentation: architecture, Mermaid
+                        diagram, quickstart, benchmark methodology/results.
+requirements.txt        Pinned runtime + dev dependencies
+                        (langgraph, openai, pydantic, python-dotenv,
+                        pytest, ruff).
+pyproject.toml          Ruff lint config and pytest testpaths.
+.env.example            Template for credentials and tuning knobs. Copy to
+                        .env and fill in - never commit real keys.
+.gitignore              Excludes .venv, .env, *.db, caches and build output.
+
+.github/workflows/
+    ci.yml              GitHub Actions: checkout -> Python 3.12 ->
+                        pip install -> ruff check -> seed DB -> pytest.
+                        Requires no secrets.
+
+data/
+    seed_db.py          Deterministic synthetic enterprise DB generator.
+                        Creates customers, products, orders and
+                        support_tickets with FKs, indexes, NULLs and data
+                        quirks. CLI: --db-path. Fixed random seed.
+    enterprise.db       Generated SQLite file (git-ignored; rebuild with
+                        seed_db.py).
+
+src/                    The agent package (imported as `src.*`)
+    __init__.py         Package marker + one-line description.
+    schemas.py          Pydantic v2 models: SQLGenerationResponse
+                        (validated LLM output) and AgentState (LangGraph
+                        state), plus AttemptRecord.
+    llm_client.py       Provider-independent LLM client. OpenAI-compatible
+                        Groq + Hugging Face providers, env-based credentials,
+                        retryable-error fallback, structured JSON parsing,
+                        provider/model metadata, secret-free errors.
+    graph.py            LangGraph state machine: generate_sql ->
+                        execute_sql -> should_continue. Schema discovery,
+                        read-only URI, authorizer, timeout, row cap,
+                        retry/healing logic, attempt history.
+    main.py             CLI entry point (python -m src.main). Flags:
+                        --query (required), --provider, --db-path,
+                        --max-retries, --verbose. Prints SQL, reasoning,
+                        attempts, healed flag, result table, latency.
+
+tests/
+    test_agent.py       26 pytest tests. FakeLLM scripts LLM responses;
+                        temp DBs via seed_db. Covers security rejections,
+                        CTEs, schema discovery, malformed LLM output,
+                        provider fallback, missing DB, retry limits,
+                        error propagation and full self-healing recovery.
+
+benchmarks/
+    run_eval.py         15-question benchmark. --mode mock (offline,
+                        scripted ground-truth SQL, deterministic) or
+                        --mode live (real provider). Accuracy = returned
+                        rows compared to ground-truth results, not just
+                        "query ran". Writes benchmarks/report.md.
+    report.md           Last generated benchmark report (mock mode).
+
+ui/
+    app.py              Streamlit web UI: question box, provider picker,
+                        DB path, max retries; displays generated SQL,
+                        reasoning, attempts, healed badge, results table
+                        and latency. Run: streamlit run ui/app.py
+================================================================================

@@ -1,0 +1,100 @@
+================================================================================
+SELF-HEALING SQL AGENT - HOW IT WORKS
+================================================================================
+
+OVERVIEW
+--------
+The agent turns a natural-language question into a safe, read-only SQL query
+against a SQLite database. It uses a cloud-hosted open-source LLM to write
+SQL, executes the SQL inside a locked-down SQLite connection, and if the
+database rejects the query it feeds the *exact* error message back to the
+model so it can fix its own mistake. This loop is orchestrated by a
+LangGraph state machine.
+
+END-TO-END FLOW (what happens when you ask a question)
+------------------------------------------------------
+1. You run:  python -m src.main --query "..." --provider groq
+   (or use the Streamlit UI in ui/app.py)
+
+2. src/main.py parses arguments, loads .env credentials, resolves the
+   database path relative to the repo root, and calls run_agent() in
+   src/graph.py.
+
+3. LangGraph starts at the generate_sql node:
+   a. inspect_schema() connects to the DB read-only and pulls every table,
+      column, data type and foreign-key relationship using PRAGMA.
+   b. LLMClient.build_prompt() assembles: schema + question. On retries it
+      also appends the previous SQL and the exact SQLite error.
+   c. LLMClient.generate() calls the primary provider (Groq). If Groq hits a
+      retryable failure (429, 5xx, timeout) it automatically retries the
+      same prompt against Hugging Face. The structured JSON reply is parsed
+      and validated by the SQLGenerationResponse Pydantic model.
+   d. The node stores sql_query, reasoning, tables_used, provider/model used,
+      and appends an entry to attempt_history.
+
+4. LangGraph moves to execute_sql:
+   a. validate_read_only_sql() rejects anything that is not a single
+      SELECT/WITH statement or that contains write keywords.
+   b. execute_sql_safely() opens the DB with a read-only URI
+      (file:...?mode=ro), installs a SQLite authorizer that whitelists only
+      SELECT/READ/FUNCTION/RECURSIVE actions, sets a progress-handler
+      timeout, and caps the number of returned rows.
+   c. On success the node stores columns/rows and marks status "success".
+   d. On sqlite3.Error it stores the exact error string and marks status
+      "error". On SecurityViolationError it marks "security_violation" and
+      the graph terminates immediately - the LLM is never asked to bypass
+      a security rule.
+
+5. should_continue routes:
+   - success            -> END
+   - security_violation -> END (no retry, by design)
+   - error & retry_count < max_retries -> back to generate_sql
+     (max_retries default = 3, so at most 4 total executions)
+   - error & retries exhausted -> END with status "error"
+
+6. src/main.py prints the provider actually used, the SQL, reasoning,
+   attempt count, whether healing occurred, a formatted result table and
+   total latency.
+
+WHY IT IS "SELF-HEALING"
+------------------------
+The database engine is the oracle. Instead of trusting the LLM, the agent
+runs its output and uses the real SQLite error (e.g. "no such column:
+customer_name") as feedback. The retry prompt explicitly asks for a
+*corrected* query for the same question, not a different question. The
+graph keeps the full attempt_history so every generation and execution
+outcome is auditable.
+
+SECURITY MODEL (defense in depth)
+---------------------------------
+Layer 1: keyword/statement-shape pre-filter (necessary but NOT sufficient).
+Layer 2: read-only SQLite URI - the file cannot be opened for writing.
+Layer 3: sqlite3 authorizer callback - the engine itself denies every
+         action except SELECT, READ, FUNCTION and RECURSIVE.
+Layer 4: execution timeout (progress handler) and row-limit cap.
+
+PROVIDER FALLBACK RULES
+-----------------------
+Fallback Groq -> Hugging Face happens ONLY for transient failures:
+HTTP 429, HTTP 5xx, connection errors, timeouts. Auth failures (401/403),
+bad requests and malformed LLM output do NOT trigger fallback - they fail
+fast so you don't silently burn quota on a misconfiguration.
+
+CONFIGURATION (environment variables / .env)
+--------------------------------------------
+GROQ_API_KEY            primary provider key (required for --provider groq)
+GROQ_MODEL              override default llama-3.3-70b-versatile
+HF_TOKEN                fallback provider key
+HF_MODEL                override default deepseek-ai/DeepSeek-V3-0324
+LLM_TIMEOUT_SECONDS     per-request timeout (default 60)
+MAX_RETRIES             healing retries, capped at 3
+MAX_RESULT_ROWS         result cap (default 200)
+QUERY_TIMEOUT_SECONDS   per-query execution timeout (default 10)
+DATABASE_PATH           DB location (default data/enterprise.db)
+
+TESTING
+-------
+pytest runs 26 tests with a fully mocked LLM - no API keys or network
+needed. benchmarks/run_eval.py --mode mock runs a deterministic offline
+benchmark; --mode live performs real LLM evaluation.
+================================================================================
