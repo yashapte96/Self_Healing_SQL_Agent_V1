@@ -75,7 +75,7 @@ MULTI-ENGINE & WRITES
 - Writes (INSERT/UPDATE/DELETE) are possible ONLY when the target is in
   RW_ALLOWED_TARGETS, the run used --allow-writes / the UI checkbox, AND
   a human confirms the exact SQL (CLI prompt / UI button ->
-  confirm_pending_write()). Only CREATE TABLE DDL is allowed; all other DDL is banned everywhere.
+  confirm_pending_write()). On whitelisted+confirmed targets ANY single statement is allowed (incl. DROP/ALTER/PRAGMA/ATTACH); elsewhere everything non-SELECT is banned.
 
 SECURITY MODEL (defense in depth)
 ---------------------------------

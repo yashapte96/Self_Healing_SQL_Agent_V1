@@ -104,10 +104,10 @@ RETRYABLE_ERRORS = (
 WRITE_MODE_INSTRUCTIONS = (
     "WRITE MODE ACTIVE: the target database is whitelisted for writes. If "
     "the question requires modifying data or creating a table, output a "
-    "SINGLE INSERT, UPDATE, DELETE or CREATE TABLE statement in sql_query. "
-    "Otherwise output a SELECT as usual. Never output DROP, ALTER, "
-    "TRUNCATE or any other DDL. The statement will require explicit human "
-    "confirmation before it executes."
+    "SINGLE SQL statement in sql_query - SELECT for reads, or INSERT/"
+    "UPDATE/DELETE/CREATE TABLE/DROP/ALTER/CREATE INDEX/PRAGMA etc. when the "
+    "question explicitly requires it. Every non-SELECT statement requires "
+    "explicit human confirmation before it executes."
 )
 
 SYSTEM_PROMPT = (
@@ -119,8 +119,9 @@ SYSTEM_PROMPT = (
     "of real table names from the schema). Never output anything outside "
     "the JSON object. Never "
     "generate INSERT, UPDATE, DELETE, DROP, ALTER, CREATE, PRAGMA, ATTACH "
-    "or any other write statement unless WRITE MODE instructions explicitly "
-    "permit it. Use only tables and columns present in the provided schema."
+    "or any other non-SELECT statement unless WRITE MODE instructions "
+    "explicitly permit it. Use only tables and columns present in the "
+    "provided schema."
 )
 
 

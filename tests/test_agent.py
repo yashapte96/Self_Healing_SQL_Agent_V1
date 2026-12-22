@@ -392,10 +392,39 @@ def test_confirm_pending_write_executes(
     conn.close()
 
 
-def test_ddl_never_allowed_even_whitelisted(
+def test_ddl_requires_confirmation_even_whitelisted(
     db_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("RW_ALLOWED_TARGETS", str(db_path.resolve()))
+    llm = FakeLLM([_resp("DROP TABLE orders")])
+    state = run_agent("drop orders", db_path=db_path, llm=llm,
+                      allow_writes=True)
+    # Dangerous DDL is allowed only after explicit confirmation.
+    assert state["execution_status"] == "pending_write"
+
+
+def test_admin_op_confirm_executes(
+    db_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.graph import confirm_pending_write
+
+    monkeypatch.setenv("RW_ALLOWED_TARGETS", str(db_path.resolve()))
+    llm = FakeLLM([_resp("CREATE INDEX idx_total ON orders(total_amount)")])
+    state = run_agent("index orders by total", db_path=db_path, llm=llm,
+                      allow_writes=True)
+    assert state["execution_status"] == "pending_write"
+    update = confirm_pending_write(state)
+    assert update["execution_status"] == "success"
+    conn = sqlite3.connect(db_path)
+    idx = {r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='index'")}
+    assert "idx_total" in idx
+    conn.close()
+
+
+def test_admin_op_blocked_without_whitelist(
+    db_path: Path,
+) -> None:
     llm = FakeLLM([_resp("DROP TABLE orders")])
     state = run_agent("drop orders", db_path=db_path, llm=llm,
                       allow_writes=True)
@@ -554,11 +583,14 @@ def test_write_without_allow_writes_is_violation(
     assert state["execution_status"] == "security_violation"
 
 
-def test_create_index_still_blocked(
+def test_admin_statements_validate_for_whitelisted_targets(
     db_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from src.db import SecurityViolationError, validate_write_sql
+    from src.db import validate_write_sql
 
     monkeypatch.setenv("RW_ALLOWED_TARGETS", str(db_path.resolve()))
-    with pytest.raises(SecurityViolationError):
-        validate_write_sql("CREATE INDEX idx_x ON orders(total_amount)")
+    # Dangerous ops are permitted by the validator; the graph's
+    # whitelist + confirmation gate is what actually protects them.
+    assert validate_write_sql("CREATE INDEX idx_x ON orders(total_amount)")
+    assert validate_write_sql("DROP TABLE orders")
+    assert validate_write_sql("PRAGMA table_info(orders)")

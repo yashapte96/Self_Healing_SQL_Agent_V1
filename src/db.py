@@ -90,6 +90,18 @@ def is_write_request(sql: str) -> bool:
     return is_write_sql(sql) or is_create_table_sql(sql)
 
 
+def is_admin_sql(sql: str) -> bool:
+    """True for dangerous/admin single statements (DROP, ALTER, PRAGMA, ...).
+
+    Only call this AFTER is_write_request has been ruled out - CREATE TABLE
+    also contains a forbidden keyword but is handled by the write path.
+    """
+    cleaned = strip_sql(sql)
+    if not cleaned or ";" in cleaned:
+        return False
+    return bool(_ALWAYS_FORBIDDEN.search(cleaned))
+
+
 def is_read_sql(sql: str) -> bool:
     return bool(_SELECT_START.match(strip_sql(sql)))
 
@@ -143,16 +155,31 @@ def validate_create_table_sql(sql: str) -> str:
     return cleaned
 
 
+def validate_admin_sql(sql: str) -> str:
+    """Validate a dangerous/admin statement for a whitelisted+confirmed target.
+
+    The permission gate lives in the graph (whitelist + confirmation); here
+    we only enforce the single-statement rule.
+    """
+    return check_single_statement(sql)
+
+
 def validate_write_sql(sql: str) -> str:
-    """Validate a write statement (DML or CREATE TABLE) for a whitelisted target."""
+    """Validate any mutating statement for a whitelisted target.
+
+    Routes to the strict DML/CREATE TABLE validators, or to the admin
+    validator for dangerous operations (DROP/ALTER/PRAGMA/ATTACH/...).
+    """
     cleaned = check_single_statement(sql)
     if is_create_table_sql(cleaned):
         return validate_create_table_sql(cleaned)
-    if not is_write_sql(cleaned):
-        raise SecurityViolationError(
-            "Only INSERT, UPDATE, DELETE or CREATE TABLE are allowed as writes."
-        )
-    return forbid_dangerous_keywords(cleaned)
+    if is_write_sql(cleaned):
+        return forbid_dangerous_keywords(cleaned)
+    if is_admin_sql(cleaned):
+        return validate_admin_sql(cleaned)
+    raise SecurityViolationError(
+        "Statement is not a permitted write/admin operation."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -407,6 +434,11 @@ def _write_authorizer(action: int, *_: Any) -> int:
     )
 
 
+def _admin_authorizer(action: int, *_: Any) -> int:
+    """Permit every action - used only after whitelist+confirmation gate."""
+    return sqlite3.SQLITE_OK
+
+
 class SQLiteBackend(BaseBackend):
     """sqlite3 backend with URI read-only mode and authorizer guardrails."""
 
@@ -449,8 +481,9 @@ class SQLiteBackend(BaseBackend):
 
     def execute_write(self, sql: str) -> dict[str, Any]:
         cleaned = validate_write_sql(sql)
+        authorizer = _admin_authorizer if is_admin_sql(cleaned) else _write_authorizer
         conn = sqlite3.connect(str(self.path))
-        conn.set_authorizer(_write_authorizer)
+        conn.set_authorizer(authorizer)
         try:
             cur = conn.execute(cleaned)
             conn.commit()

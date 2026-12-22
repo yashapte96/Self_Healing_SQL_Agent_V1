@@ -24,6 +24,7 @@ from langgraph.graph import END, StateGraph
 from src.db import (
     DBTarget,
     SecurityViolationError,
+    is_admin_sql,
     is_write_request,
     resolve_target,
     validate_readonly_sql,
@@ -120,7 +121,7 @@ def execute_sql_node(state: AgentState, target: DBTarget) -> dict[str, Any]:
     history = [dict(h) for h in state.get("attempt_history", [])]
 
     # --- Write statements: opt-in + whitelist + confirmation gate -----------
-    if is_write_request(sql):
+    if is_write_request(sql) or is_admin_sql(sql):
         if not state.get("allow_writes") or not target.rw_allowed:
             reason = (
                 "writes not enabled for this run (--allow-writes / UI checkbox)"
