@@ -497,3 +497,26 @@ def test_resolve_target_oledb_kind() -> None:
         "Initial Catalog=DB;Data Source=HOST"
     )
     assert target.kind == "generic"
+
+
+def test_malformed_output_falls_back_to_secondary_provider() -> None:
+    """LLMResponseError on primary should try the fallback provider."""
+    client = LLMClient(primary="groq")
+    payload = {"sql_query": "SELECT 1", "reasoning": "ok", "tables_used": ["t"]}
+
+    groq_client = MagicMock()
+    groq_client.chat.completions.create.return_value = MagicMock(
+        choices=[MagicMock(message=MagicMock(content="not json"))]
+    )
+    hf_client = MagicMock()
+    hf_client.chat.completions.create.return_value = MagicMock(
+        choices=[MagicMock(message=MagicMock(content=json.dumps(payload)))]
+    )
+
+    def fake_get_client(name: str):
+        return groq_client if name == "groq" else hf_client
+
+    with patch.object(client, "_get_client", side_effect=fake_get_client):
+        result = client.generate("q", "schema")
+
+    assert result.provider == "huggingface"

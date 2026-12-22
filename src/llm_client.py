@@ -112,9 +112,10 @@ SYSTEM_PROMPT = (
     "You are an expert relational database query generator. Given a database "
     "schema and a "
     "natural-language question, respond with ONLY a JSON object containing "
-    'exactly these keys: "sql_query" (a single read-only SQLite SELECT '
-    'statement), "reasoning" (a short explanation), and "tables_used" (a list '
-    "of table names). Never output anything outside the JSON object. Never "
+    'exactly these keys: "sql_query" (a single read-only SQL statement), '
+    '"reasoning" (a short explanation), and "tables_used" (a non-empty list '
+    "of real table names from the schema). Never output anything outside "
+    "the JSON object. Never "
     "generate INSERT, UPDATE, DELETE, DROP, ALTER, CREATE, PRAGMA, ATTACH or "
     "any other write statement. Use only tables and columns present in the "
     "provided schema."
@@ -229,6 +230,7 @@ class LLMClient:
             write_mode=write_mode, dialect=dialect,
         )
         errors: list[str] = []
+        response_errors = 0
         for provider_name in self._provider_order():
             model = self._model_for(provider_name)
             try:
@@ -237,6 +239,21 @@ class LLMClient:
                     ProviderAttempt(provider=provider_name, model=model, success=True)
                 )
                 return result
+            except LLMResponseError as exc:
+                # Malformed structured output is a provider-quality failure:
+                # worth trying the fallback provider before giving up.
+                response_errors += 1
+                logger.warning(
+                    "Provider %s returned invalid structured output: %s",
+                    provider_name, exc,
+                )
+                self.attempts.append(
+                    ProviderAttempt(
+                        provider=provider_name, model=model,
+                        success=False, error="LLMResponseError",
+                    )
+                )
+                errors.append(f"{provider_name}: malformed response")
             except Exception as exc:
                 if not _is_retryable(exc):
                     raise
@@ -251,6 +268,11 @@ class LLMClient:
                     )
                 )
                 errors.append(f"{provider_name}: {type(exc).__name__}")
+        if response_errors and response_errors == len(errors):
+            raise LLMResponseError(
+                "All providers returned malformed structured output. "
+                "Failures: " + "; ".join(errors)
+            )
         raise AllProvidersFailedError(
             "All LLM providers failed. Check your API keys, quotas and network "
             "connection, then retry. Failures: " + "; ".join(errors)
