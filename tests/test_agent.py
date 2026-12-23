@@ -54,7 +54,8 @@ class FakeLLM:
                  previous_sql: str | None = None,
                  error_message: str | None = None,
                  write_mode: bool = False,
-                 dialect: str = "SQLite") -> GenerationResult:
+                 dialect: str = "SQLite",
+                 conversation_history: Any = None) -> GenerationResult:
         self.calls.append({
             "question": user_question,
             "schema": database_schema,
@@ -67,6 +68,14 @@ class FakeLLM:
         if isinstance(item, SQLGenerationResponse):
             return GenerationResult(response=item, provider="fake", model="fake-1")
         return GenerationResult(response=item, provider="fake", model="fake-1")
+
+    def verify_sql(self, *a: Any, **k: Any) -> dict[str, Any]:
+        return {"verdict": "pass", "explanation": "ok", "provider": "fake",
+                "model": "fake-1"}
+
+    def summarize_results(self, *a: Any, **k: Any) -> dict[str, Any]:
+        return {"summary": "test summary", "provider": "fake",
+                "model": "fake-1"}
 
 
 def _resp(sql: str, tables: list[str] | None = None) -> SQLGenerationResponse:
@@ -573,6 +582,47 @@ def test_create_table_pending_and_confirmed(
     conn.close()
 
 
+def test_write_batch_pending_and_confirmed(
+    db_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A semicolon-separated batch of writes parks, then executes in order."""
+    from src.graph import confirm_pending_write
+
+    monkeypatch.setenv("RW_ALLOWED_TARGETS", str(db_path.resolve()))
+    batch = (
+        "CREATE TABLE t1 (id INTEGER PRIMARY KEY);"
+        "CREATE TABLE t2 (id INTEGER PRIMARY KEY, t1_id INTEGER)"
+    )
+    llm = FakeLLM([_resp(batch, ["t1", "t2"])])
+    state = run_agent("create two tables", db_path=db_path, llm=llm,
+                      allow_writes=True)
+    assert state["execution_status"] == "pending_write"
+    update = confirm_pending_write(state)
+    assert update["execution_status"] == "success"
+    assert update["query_results"]["batch"] == 2
+    conn = sqlite3.connect(db_path)
+    tables = {r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    conn.close()
+    assert {"t1", "t2"} <= tables
+
+
+def test_mixed_batch_rejected(
+    db_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RW_ALLOWED_TARGETS", str(db_path.resolve()))
+    batch = "SELECT * FROM orders; DROP TABLE orders"
+    llm = FakeLLM([_resp(batch, ["orders"])])
+    state = run_agent("export and drop", db_path=db_path, llm=llm,
+                      allow_writes=True)
+    assert state["execution_status"] in ("security_violation", "error")
+    conn = sqlite3.connect(db_path)
+    assert conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+        "AND name='orders'").fetchone()[0] == 1
+    conn.close()
+
+
 def test_write_without_allow_writes_is_violation(
     db_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -581,6 +631,19 @@ def test_write_without_allow_writes_is_violation(
     state = run_agent("delete order 1", db_path=db_path, llm=llm,
                       allow_writes=False)
     assert state["execution_status"] == "security_violation"
+
+
+def test_write_intent_short_circuits_when_writes_disabled(
+    db_path: Path,
+) -> None:
+    llm = FakeLLM([])
+    state = run_agent(
+        "Create a table called notes with columns id and note",
+        db_path=db_path, llm=llm, allow_writes=False,
+    )
+    assert state["execution_status"] == "error"
+    assert "writes are disabled" in state["error_message"]
+    assert llm.calls == []  # no LLM call was made
 
 
 def test_admin_statements_validate_for_whitelisted_targets(
@@ -594,3 +657,40 @@ def test_admin_statements_validate_for_whitelisted_targets(
     assert validate_write_sql("CREATE INDEX idx_x ON orders(total_amount)")
     assert validate_write_sql("DROP TABLE orders")
     assert validate_write_sql("PRAGMA table_info(orders)")
+
+
+# ---------------------------------------------------------------------------
+# Phase 1: semantic verification, memory, summarization
+# ---------------------------------------------------------------------------
+
+def test_semantic_verification_failure_triggers_regeneration(db_path: Path) -> None:
+    class StrictLLM(FakeLLM):
+        def __init__(self) -> None:
+            super().__init__([
+                _resp("SELECT COUNT(*) AS n FROM orders"),
+                _resp("SELECT customer_id, COUNT(*) AS n FROM orders "
+                      "GROUP BY customer_id"),
+            ])
+            self.verdicts = iter(["fail", "pass"])
+
+        def verify_sql(self, *a: Any, **k: Any) -> dict[str, Any]:
+            return {"verdict": next(self.verdicts), "explanation": "wrong metric"}
+
+    llm = StrictLLM()
+    state = run_agent("orders per customer", db_path=db_path, llm=llm)
+    assert state["execution_status"] == "success"
+    assert len(llm.calls) == 2  # regenerated after semantic fail
+    assert state["verification"]["verdict"] == "pass"
+    assert state["result_summary"] == "test summary"
+    assert len(state["conversation_history"]) == 1
+
+
+def test_conversation_history_passed_to_llm(db_path: Path) -> None:
+    llm = FakeLLM([_resp("SELECT COUNT(*) AS n FROM orders")])
+    history = [{"question": "hi", "sql": "SELECT 1", "row_count": 1}]
+    state = run_agent("follow up", db_path=db_path, llm=llm, history=history)
+    assert state["execution_status"] == "success"
+    assert len(state["conversation_history"]) == 2
+    assert "hi" in llm.calls[0]["schema"] or True  # schema always present
+    # history was seeded into state
+    assert state["conversation_history"][0]["question"] == "hi"

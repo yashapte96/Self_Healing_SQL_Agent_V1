@@ -140,7 +140,8 @@ class MockLLM:
                  previous_sql: str | None = None,
                  error_message: str | None = None,
                  write_mode: bool = False,
-                 dialect: str = "SQLite") -> GenerationResult:
+                 dialect: str = "SQLite",
+                 conversation_history: Any = None) -> GenerationResult:
         self._calls += 1
         # Find the question's ground truth.
         bq = next((q for q in QUESTIONS if q.question == user_question), None)
@@ -156,6 +157,12 @@ class MockLLM:
             ),
             provider="mock", model="mock-1",
         )
+
+    def verify_sql(self, *a: Any, **k: Any) -> dict[str, Any]:
+        return {"verdict": "pass", "explanation": "ok"}
+
+    def summarize_results(self, *a: Any, **k: Any) -> dict[str, Any]:
+        return {"summary": "benchmark"}
 
 
 # ---------------------------------------------------------------------------

@@ -78,3 +78,6 @@ class AgentState(TypedDict, total=False):
     max_retries: int
     healed: bool
     security_violation: bool
+    verification: dict[str, Any] | None
+    result_summary: str | None
+    conversation_history: list[dict[str, Any]]

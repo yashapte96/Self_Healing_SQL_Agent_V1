@@ -108,6 +108,14 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Reasoning     : {state.get('reasoning')}")
     print(f"Attempts      : {len(attempts)}")
     print(f"Self-healed   : {'yes' if state.get('healed') else 'no'}")
+    verification = state.get("verification")
+    if verification:
+        verdict = verification.get("verdict", "?")
+        print(f"Verified      : {verdict}"
+              + (f" ({verification.get('explanation')})"
+                 if verification.get("explanation") else ""))
+    if state.get("result_summary"):
+        print(f"Summary       : {state['result_summary']}")
 
     status = state.get("execution_status")
     if status == "pending_write":

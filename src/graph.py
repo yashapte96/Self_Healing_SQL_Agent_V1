@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -24,9 +25,11 @@ from langgraph.graph import END, StateGraph
 from src.db import (
     DBTarget,
     SecurityViolationError,
+    classify_statement,
     is_admin_sql,
     is_write_request,
     resolve_target,
+    split_sql_statements,
     validate_readonly_sql,
 )
 from src.llm_client import LLMClient
@@ -92,6 +95,7 @@ def generate_sql_node(state: AgentState, llm: LLMClient, target: DBTarget) -> di
         error_message=state.get("error_message"),
         write_mode=write_mode,
         dialect=target.dialect,
+        conversation_history=state.get("conversation_history"),
     )
     history = list(state.get("attempt_history", []))
     history.append(_record_attempt(
@@ -108,6 +112,8 @@ def generate_sql_node(state: AgentState, llm: LLMClient, target: DBTarget) -> di
         "attempt_history": history,
         "error_message": None,
         "pending_write": None,
+        "verification": None,
+        "result_summary": None,
     }
     if state.get("attempt_history"):
         # This generation is a self-healing retry.
@@ -121,7 +127,27 @@ def execute_sql_node(state: AgentState, target: DBTarget) -> dict[str, Any]:
     history = [dict(h) for h in state.get("attempt_history", [])]
 
     # --- Write statements: opt-in + whitelist + confirmation gate -----------
-    if is_write_request(sql) or is_admin_sql(sql):
+    statements = split_sql_statements(sql)
+    multi = len(statements) > 1
+    if multi:
+        # Batches are only allowed when EVERY statement is a write/admin
+        # op - reads can never be smuggled into a batch.
+        kinds = {classify_statement(s) for s in statements}
+        write_batch = kinds <= {"write", "admin"}
+    else:
+        write_batch = False
+    if is_write_request(sql) or is_admin_sql(sql) or write_batch:
+        if multi and not write_batch:
+            history[-1]["error"] = (
+                "Mixed/multi-statement batch rejected: every statement "
+                "must be a write or admin operation."
+            )
+            return {
+                "error_message": "Mixed SQL batch is not allowed.",
+                "execution_status": "security_violation",
+                "security_violation": True,
+                "attempt_history": history,
+            }
         if not state.get("allow_writes") or not target.rw_allowed:
             reason = (
                 "writes not enabled for this run (--allow-writes / UI checkbox)"
@@ -145,7 +171,10 @@ def execute_sql_node(state: AgentState, target: DBTarget) -> dict[str, Any]:
                 "attempt_history": history,
             }
         try:
-            result = target.backend.execute_write(sql)
+            if multi:
+                result = target.backend.execute_write_batch(sql)
+            else:
+                result = target.backend.execute_write(sql)
         except Exception as exc:
             history[-1]["error"] = str(exc)
             return {
@@ -196,16 +225,80 @@ def execute_sql_node(state: AgentState, target: DBTarget) -> dict[str, Any]:
         }
 
 
+def verify_and_summarize_node(state: AgentState, llm: LLMClient) -> dict[str, Any]:
+    """Node 3: semantic verification + plain-English summary (reads only).
+
+    A "fail" verdict feeds back into generate_sql as healing feedback while
+    retries remain; the executed results are still preserved in state.
+    """
+    if state.get("execution_status") != "success":
+        return {}
+    results = state.get("query_results") or {}
+    if results.get("write"):
+        return {}
+
+    verify_fn = getattr(llm, "verify_sql", None)
+    summarize_fn = getattr(llm, "summarize_results", None)
+    update: dict[str, Any] = {}
+    verification = None
+
+    if verify_fn is not None:
+        try:
+            verification = verify_fn(
+                state["user_question"],
+                state.get("generated_sql", ""),
+                state.get("database_schema", ""),
+                results.get("rows", []),
+                results.get("columns", []),
+            )
+        except Exception as exc:
+            logger.warning("Semantic verification failed: %s", exc)
+            verification = {"verdict": "pass", "explanation": "unavailable"}
+        update["verification"] = verification
+
+    verdict = (verification or {}).get("verdict", "pass")
+    if verdict == "fail":
+        explanation = (verification or {}).get("explanation", "")
+        update["error_message"] = f"Semantic check failed: {explanation}"
+        return update
+
+    if summarize_fn is not None:
+        try:
+            summary = summarize_fn(
+                state["user_question"],
+                state.get("generated_sql", ""),
+                results.get("columns", []),
+                results.get("rows", []),
+                results.get("row_count", 0),
+            )
+            update["result_summary"] = summary.get("summary", "")
+        except Exception as exc:
+            logger.warning("Result summarization failed: %s", exc)
+
+    # Record the completed turn for multi-turn memory.
+    history = list(state.get("conversation_history", []))
+    history.append({
+        "question": state["user_question"],
+        "sql": state.get("generated_sql", ""),
+        "row_count": results.get("row_count", 0),
+    })
+    update["conversation_history"] = history[-20:]
+    return update
+
+
 def should_continue(state: AgentState) -> str:
-    """Node 3: route to END, back to generate_sql, or terminate."""
+    """Node 4: route to END, back to generate_sql, or terminate."""
     status = state.get("execution_status")
+    verdict = (state.get("verification") or {}).get("verdict")
+    max_retries = state.get("max_retries", 3)
+    retry_count = state.get("retry_count", 0)
+    if status == "success" and verdict == "fail" and retry_count < max_retries:
+        return "generate_sql"
     if status in ("success", "pending_write"):
         return END
     if state.get("security_violation"):
         logger.warning("Terminating: security violation - no LLM bypass allowed.")
         return END
-    max_retries = state.get("max_retries", 3)
-    retry_count = state.get("retry_count", 0)
     if status == "error" and retry_count < max_retries:
         return "generate_sql"
     return END
@@ -230,14 +323,38 @@ def build_agent(
     graph = StateGraph(AgentState)
     graph.add_node("generate_sql", lambda s: generate_sql_node(s, llm, target))
     graph.add_node("execute_sql", lambda s: execute_sql_node(s, target))
+    graph.add_node("verify_and_summarize",
+                   lambda s: verify_and_summarize_node(s, llm))
     graph.set_entry_point("generate_sql")
     graph.add_edge("generate_sql", "execute_sql")
+    graph.add_edge("execute_sql", "verify_and_summarize")
     graph.add_conditional_edges(
-        "execute_sql",
+        "verify_and_summarize",
         should_continue,
         {"generate_sql": "generate_sql", END: END},
     )
     return graph.compile()
+
+
+# Matches questions that clearly ask for a write/admin operation, used to
+# short-circuit with a helpful message when writes are not enabled (the LLM
+# otherwise tends to "smuggle" DDL inside a SELECT string literal).
+_WRITE_INTENT = re.compile(
+    r"\b("
+    r"create\s+(?:\w+\s+){0,4}(?:table|index|view|database)"
+    r"|insert\s+into"
+    r"|update\s+[\w.\[\]]+\s+set"
+    r"|delete\s+from"
+    r"|drop\s+(?:\w+\s+){0,3}(?:table|index|view|database)"
+    r"|alter\s+(?:\w+\s+){0,3}(?:table|index|view|database)"
+    r"|truncate\s+(?:\w+\s+){0,3}(?:table|database)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_write_request(question: str) -> bool:
+    return bool(_WRITE_INTENT.search(question))
 
 
 def run_agent(
@@ -249,11 +366,52 @@ def run_agent(
     max_retries: int = 3,
     allow_writes: bool = False,
     write_confirmed: bool = False,
+    history: list[dict[str, Any]] | None = None,
     llm: LLMClient | None = None,
+    previous_sql: str | None = None,
+    repair_error: str | None = None,
 ) -> AgentState:
-    """Convenience wrapper: build the graph and run one question."""
+    """Convenience wrapper: build the graph and run one question.
+
+    ``previous_sql``/``repair_error`` seed repair context so a failed
+    statement (e.g. a rejected write) can be regenerated with the exact
+    database error as feedback.
+    """
     spec = db_spec if db_spec is not None else db_path
     target = resolve_target(spec)
+
+    # Fast, friendly refusal for obvious write requests when the write path
+    # is not enabled - avoids ~1min of LLM retries ending in a confusing
+    # "multiple statements" error.
+    if not (allow_writes and target.rw_allowed) \
+            and _looks_like_write_request(question):
+        return {
+            "user_question": question,
+            "db_spec": target.spec,
+            "db_kind": target.kind,
+            "db_location": target.location,
+            "rw_allowed": target.rw_allowed,
+            "allow_writes": allow_writes,
+            "write_confirmed": write_confirmed,
+            "retry_count": 0,
+            "max_retries": max_retries,
+            "attempt_history": [],
+            "execution_status": "error",
+            "security_violation": False,
+            "healed": False,
+            "pending_write": None,
+            "verification": None,
+            "result_summary": None,
+            "error_message": (
+                "This looks like a write/admin request, but writes are "
+                "disabled for this run. Enable 'Allow writes on this "
+                "database' in the sidebar (the target is also added to "
+                "RW_ALLOWED_TARGETS) and ask again - the agent will show "
+                "the exact SQL for your confirmation before executing."
+            ),
+            "conversation_history": list(history or []),
+        }
+
     client = llm or LLMClient(primary=provider)
     agent = build_agent(spec, llm=client, max_retries=max_retries,
                         allow_writes=allow_writes)
@@ -272,6 +430,11 @@ def run_agent(
         "security_violation": False,
         "healed": False,
         "pending_write": None,
+        "verification": None,
+        "result_summary": None,
+        "generated_sql": previous_sql,
+        "error_message": repair_error,
+        "conversation_history": list(history or []),
     }
     result: AgentState = agent.invoke(initial)
     return result
@@ -291,7 +454,11 @@ def confirm_pending_write(state: AgentState) -> dict[str, Any]:
         raise SecurityViolationError(
             "Target is not whitelisted for writes (RW_ALLOWED_TARGETS)."
         )
-    result = target.backend.execute_write(pending["sql"])
+    pending_sql = pending["sql"]
+    if len(split_sql_statements(pending_sql)) > 1:
+        result = target.backend.execute_write_batch(pending_sql)
+    else:
+        result = target.backend.execute_write(pending_sql)
     history = [dict(h) for h in state.get("attempt_history", [])]
     if history:
         history[-1].update(row_count=result["row_count"], error=None)

@@ -103,18 +103,32 @@ RETRYABLE_ERRORS = (
 
 WRITE_MODE_INSTRUCTIONS = (
     "WRITE MODE ACTIVE: the target database is whitelisted for writes. If "
-    "the question requires modifying data or creating a table, output a "
-    "SINGLE SQL statement in sql_query - SELECT for reads, or INSERT/"
-    "UPDATE/DELETE/CREATE TABLE/DROP/ALTER/CREATE INDEX/PRAGMA etc. when the "
-    "question explicitly requires it. Every non-SELECT statement requires "
-    "explicit human confirmation before it executes."
+    "the question requires modifying data or creating tables, output the "
+    "needed SQL in sql_query - SELECT for reads, or INSERT/UPDATE/DELETE/"
+    "CREATE TABLE/DROP/ALTER/CREATE INDEX/PRAGMA etc. when the question "
+    "explicitly requires it. When a request needs several operations (e.g. "
+    "creating multiple tables), output them as separate statements "
+    "separated by semicolons IN THE CORRECT DEPENDENCY ORDER (parents "
+    "before children when CREATING so foreign keys resolve; children "
+    "before parents when DROPPING so FK constraints don't block). Every "
+    "non-SELECT statement "
+    "requires explicit human confirmation before it executes. INSERT and "
+    "UPDATE statements must reference ONLY column names present in the "
+    "schema - never invent columns. For IDENTITY/auto-increment primary "
+    "key columns, OMIT them from INSERT column lists so the engine "
+    "generates values; never insert explicit identity values. String "
+    "literals use single quotes exactly once (e.g. 'Active'), never "
+    "doubled quotes (''Active'') - doubled quotes are a syntax error in "
+    "most engines."
 )
 
 SYSTEM_PROMPT = (
     "You are an expert relational database query generator. Given a database "
     "schema and a "
     "natural-language question, respond with ONLY a JSON object containing "
-    'exactly these keys: "sql_query" (a single SQL statement), '
+    'exactly these keys: "sql_query" (SQL text - a single statement for '
+    'reads, or semicolon-separated write statements only when WRITE MODE '
+    'instructions permit), '
     '"reasoning" (a short explanation), and "tables_used" (a non-empty list '
     "of real table names from the schema). Never output anything outside "
     "the JSON object. Never "
@@ -200,20 +214,31 @@ class LLMClient:
                      previous_sql: str | None = None,
                      error_message: str | None = None,
                      write_mode: bool = False,
-                     dialect: str = "SQLite") -> str:
+                     dialect: str = "SQLite",
+                     conversation_history: list[dict[str, Any]] | None = None
+                     ) -> str:
         """Build the user prompt, including repair context on retries."""
         parts = [
             f"Target database dialect: {dialect}",
             "Database schema:\n" + database_schema,
-            f"Question: {user_question}",
         ]
+        if conversation_history:
+            lines = [
+                f"Q: {h.get('question', '')} -> SQL: {h.get('sql', '')}"
+                for h in conversation_history[-5:]
+            ]
+            parts.append(
+                "Previous conversation (for context only - answer the "
+                "latest question):\n" + "\n".join(lines)
+            )
+        parts.append(f"Question: {user_question}")
         if write_mode:
             parts.append(WRITE_MODE_INSTRUCTIONS)
         if previous_sql is not None and error_message:
             parts += [
                 "A previous attempt produced this SQL:",
                 previous_sql,
-                f"It failed with this exact SQLite error: {error_message}",
+                f"It failed with this feedback: {error_message}",
                 "Generate a corrected query that fixes this error while still "
                 "answering the original question. Do not change the intent.",
             ]
@@ -228,12 +253,14 @@ class LLMClient:
         error_message: str | None = None,
         write_mode: bool = False,
         dialect: str = "SQLite",
+        conversation_history: list[dict[str, Any]] | None = None,
     ) -> GenerationResult:
         """Generate a validated SQLGenerationResponse, falling back on retryable errors."""
         prompt = self.build_prompt(
             user_question, database_schema,
             previous_sql=previous_sql, error_message=error_message,
             write_mode=write_mode, dialect=dialect,
+            conversation_history=conversation_history,
         )
         if self.primary == "auto":
             return self._generate_race(prompt)
@@ -241,8 +268,20 @@ class LLMClient:
         response_errors = 0
         for provider_name in self._provider_order():
             model = self._model_for(provider_name)
+            result = None
+            last_exc: LLMResponseError | None = None
             try:
-                result = self._generate_with_provider(provider_name, model, prompt)
+                # One immediate resubmit absorbs transient malformed output.
+                for _ in range(2):
+                    try:
+                        result = self._generate_with_provider(
+                            provider_name, model, prompt)
+                        break
+                    except LLMResponseError as exc:
+                        last_exc = exc
+                if result is None:
+                    raise last_exc or LLMResponseError(
+                        "malformed structured output")
                 self.attempts.append(
                     ProviderAttempt(provider=provider_name, model=model, success=True)
                 )
@@ -324,7 +363,8 @@ class LLMClient:
                 )] = name
             pending = set(futures)
             errors: list[str] = []
-            retried: set[str] = set()
+            resubmits: dict[str, int] = {}
+            max_resubmits = 2
             while pending:
                 done, pending = wait(pending, return_when=FIRST_COMPLETED)
                 for fut in done:
@@ -333,10 +373,10 @@ class LLMClient:
                     try:
                         result = fut.result()
                     except LLMResponseError:
-                        # Malformed output is often transient - give this
-                        # provider one resubmit before eliminating it.
-                        if name not in retried:
-                            retried.add(name)
+                        # Malformed output is often transient - resubmit a
+                        # couple of times before eliminating this provider.
+                        if resubmits.get(name, 0) < max_resubmits:
+                            resubmits[name] = resubmits.get(name, 0) + 1
                             new_fut = pool.submit(
                                 self._generate_with_provider, name, model, prompt,
                             )
@@ -372,14 +412,11 @@ class LLMClient:
             + "; ".join(errors)
         )
 
-    def _generate_with_provider(
-        self, provider_name: str, model: str, prompt: str
-    ) -> GenerationResult:
+    def _chat_content(
+        self, provider_name: str, model: str, messages: list[dict[str, str]]
+    ) -> str:
+        """Raw chat completion returning message content (JSON mode)."""
         client = self._get_client(provider_name)
-        messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": prompt},
-        ]
         try:
             completion = client.chat.completions.create(
                 model=model,
@@ -395,6 +432,16 @@ class LLMClient:
         content = completion.choices[0].message.content
         if not content:
             raise LLMResponseError("Provider returned an empty response.")
+        return content
+
+    def _generate_with_provider(
+        self, provider_name: str, model: str, prompt: str
+    ) -> GenerationResult:
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": prompt},
+        ]
+        content = self._chat_content(provider_name, model, messages)
         try:
             data: dict[str, Any] = json.loads(self._extract_json(content))
             parsed = SQLGenerationResponse.model_validate(data)
@@ -403,6 +450,99 @@ class LLMClient:
                 f"Provider returned malformed or invalid structured output: {exc}"
             ) from exc
         return GenerationResult(response=parsed, provider=provider_name, model=model)
+
+    # ------------------------------------------------------------------
+    # Auxiliary structured calls (verification, summarization)
+    # ------------------------------------------------------------------
+    def chat_json(
+        self, system_prompt: str, user_prompt: str
+    ) -> tuple[dict[str, Any], str, str]:
+        """Generic JSON-mode call with provider fallback.
+
+        Returns (parsed_dict, provider_used, model_used).
+        """
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        order = (list(PROVIDERS) if self.primary == "auto"
+                 else self._provider_order())
+        errors: list[str] = []
+        for provider_name in order:
+            model = self._model_for(provider_name)
+            try:
+                content = self._chat_content(provider_name, model, messages)
+                return json.loads(self._extract_json(content)), provider_name, model
+            except LLMResponseError as exc:
+                logger.warning("Provider %s malformed aux output: %s",
+                               provider_name, exc)
+                errors.append(f"{provider_name}: malformed")
+            except Exception as exc:
+                if not _is_retryable(exc):
+                    raise
+                logger.warning("Provider %s aux call failed: %s",
+                               provider_name, type(exc).__name__)
+                errors.append(f"{provider_name}: {type(exc).__name__}")
+        raise AllProvidersFailedError(
+            "All providers failed for auxiliary call. " + "; ".join(errors)
+        )
+
+    def verify_sql(
+        self,
+        question: str,
+        sql: str,
+        schema: str,
+        sample_rows: list[list[Any]],
+        columns: list[str],
+    ) -> dict[str, Any]:
+        """Semantic check: does the SQL actually answer the question?
+
+        Returns {"verdict": "pass"|"fail", "explanation": str}.
+        """
+        system = (
+            "You are a meticulous SQL reviewer. Decide whether the given SQL "
+            "correctly answers the user's question about the schema. "
+            'Respond with ONLY JSON: {"verdict": "pass" or "fail", '
+            '"explanation": "one sentence"}.'
+        )
+        user = (
+            f"Schema:\n{schema}\n\nQuestion: {question}\n\nSQL:\n{sql}\n\n"
+            f"Columns: {columns}\nSample rows: {sample_rows[:5]}"
+        )
+        data, provider, model = self.chat_json(system, user)
+        verdict = str(data.get("verdict", "pass")).lower()
+        return {
+            "verdict": "fail" if verdict == "fail" else "pass",
+            "explanation": str(data.get("explanation", "")),
+            "provider": provider,
+            "model": model,
+        }
+
+    def summarize_results(
+        self, question: str, sql: str, columns: list[str],
+        rows: list[list[Any]], row_count: int,
+    ) -> dict[str, Any]:
+        """Plain-English summary of query results.
+
+        Returns {"summary": str, "provider": str, "model": str}.
+        """
+        system = (
+            "You are a data analyst. Summarize the query results in 1-3 "
+            "plain-English sentences focused on what matters to the user. "
+            'Respond with ONLY JSON: {"summary": "..."}.'
+        )
+        sample = rows[:10]
+        user = (
+            f"Question: {question}\nSQL:\n{sql}\n\n"
+            f"Columns: {columns}\nRows ({row_count} total, showing "
+            f"{len(sample)}): {sample}"
+        )
+        data, provider, model = self.chat_json(system, user)
+        return {
+            "summary": str(data.get("summary", "")),
+            "provider": provider,
+            "model": model,
+        }
 
     @staticmethod
     def _extract_json(content: str) -> str:
