@@ -182,6 +182,95 @@ def validate_write_sql(sql: str) -> str:
     )
 
 
+def split_sql_statements(sql: str) -> list[str]:
+    """Split a SQL string on top-level semicolons.
+
+    Semicolons inside quotes, bracketed identifiers and comments do not
+    split. Empty fragments are dropped.
+    """
+    parts: list[str] = []
+    buf: list[str] = []
+    i, n = 0, len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch in "'\"`":
+            j = i + 1
+            while j < n:
+                if sql[j] == ch:
+                    if j + 1 < n and sql[j + 1] == ch:
+                        j += 2
+                        continue
+                    break
+                j += 1
+            buf.append(sql[i:j + 1])
+            i = j + 1
+            continue
+        if ch == "[":
+            j = sql.find("]", i + 1)
+            j = n - 1 if j == -1 else j
+            buf.append(sql[i:j + 1])
+            i = j + 1
+            continue
+        if sql.startswith("--", i):
+            j = sql.find("\n", i)
+            j = n if j == -1 else j
+            buf.append(sql[i:j])
+            i = j
+            continue
+        if sql.startswith("/*", i):
+            j = sql.find("*/", i + 2)
+            j = n - 2 if j == -1 else j + 2
+            buf.append(sql[i:j])
+            i = j
+            continue
+        if ch == ";":
+            parts.append("".join(buf))
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    parts.append("".join(buf))
+    return [p.strip() for p in parts if p.strip()]
+
+
+def classify_statement(sql: str) -> str:
+    """Classify a single statement: 'read', 'write', 'admin' or 'other'."""
+    if is_read_sql(sql):
+        return "read"
+    if is_write_request(sql):
+        return "write"
+    if is_admin_sql(sql):
+        return "admin"
+    return "other"
+
+
+def validate_write_batch(sql: str) -> list[str]:
+    """Validate a (possibly multi-statement) write batch.
+
+    Every statement must independently be a permitted write or admin
+    operation; reads and unknown statements are rejected. Returns the
+    validated statements in order.
+    """
+    statements = split_sql_statements(sql)
+    if not statements:
+        raise SecurityViolationError("Empty SQL statement.")
+    validated = []
+    for stmt in statements:
+        kind = classify_statement(stmt)
+        if kind == "read":
+            raise SecurityViolationError(
+                "Read statements cannot be mixed into a write batch."
+            )
+        if kind == "other":
+            raise SecurityViolationError(
+                f"Statement is not a permitted write/admin operation: "
+                f"{stmt[:80]}"
+            )
+        validated.append(validate_write_sql(stmt))
+    return validated
+
+
 # ---------------------------------------------------------------------------
 # SQLite schema inspection (moved here so db.py has no dependency on graph.py)
 # ---------------------------------------------------------------------------
@@ -404,6 +493,22 @@ class BaseBackend:
     def execute_write(self, sql: str) -> dict[str, Any]:
         raise NotImplementedError
 
+    def execute_write_batch(self, sql: str) -> dict[str, Any]:
+        """Execute a semicolon-separated batch of write statements.
+
+        Default: validate the whole batch, then run each statement in
+        order. Backends may override for atomicity.
+        """
+        statements = validate_write_batch(sql)
+        total = 0
+        for stmt in statements:
+            result = self.execute_write(stmt)
+            total += result.get("row_count", 0)
+        return {
+            "columns": [], "rows": [], "row_count": total,
+            "truncated": False, "write": True, "batch": len(statements),
+        }
+
 
 # --- SQLite backend --------------------------------------------------------
 
@@ -494,6 +599,31 @@ class SQLiteBackend(BaseBackend):
                 "truncated": False,
                 "write": True,
             }
+        finally:
+            conn.close()
+
+    def execute_write_batch(self, sql: str) -> dict[str, Any]:
+        """Run a validated write batch atomically on one connection."""
+        statements = validate_write_batch(sql)
+        # One permissive authorizer for the whole batch: the graph's
+        # whitelist + confirmation gate is the real permission check.
+        conn = sqlite3.connect(str(self.path))
+        conn.set_authorizer(_admin_authorizer)
+        total = 0
+        try:
+            for stmt in statements:
+                cur = conn.execute(stmt)
+                if cur.rowcount and cur.rowcount > 0:
+                    total += cur.rowcount
+            conn.commit()
+            return {
+                "columns": [], "rows": [], "row_count": total,
+                "truncated": False, "write": True,
+                "batch": len(statements),
+            }
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
@@ -597,4 +727,24 @@ class GenericBackend(BaseBackend):
             "row_count": rowcount if rowcount >= 0 else 0,
             "truncated": False,
             "write": True,
+        }
+
+    def execute_write_batch(self, sql: str) -> dict[str, Any]:
+        """Run a validated write batch in one transaction."""
+        statements = validate_write_batch(sql)
+        engine = self._get_engine()
+        total = 0
+        with engine.begin() as conn:
+            for stmt in statements:
+                result = conn.exec_driver_sql(stmt)
+                try:
+                    rc = result.rowcount
+                except Exception:
+                    rc = -1
+                if rc and rc > 0:
+                    total += rc
+        return {
+            "columns": [], "rows": [], "row_count": total,
+            "truncated": False, "write": True,
+            "batch": len(statements),
         }
