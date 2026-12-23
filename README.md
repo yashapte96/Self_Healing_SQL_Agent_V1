@@ -3,8 +3,10 @@
 A production-oriented Python agent that answers natural-language questions
 over an enterprise SQLite database. It generates SQL with cloud-hosted
 open-source LLMs, validates and executes it under strict read-only guardrails,
-and — when execution fails — feeds the exact SQLite error back to the model
-to produce a corrected query. No local models, no Docker, no external
+and — when execution fails — feeds the exact error back to the model to
+produce a corrected query. A semantic verifier then checks the SQL actually
+answers the question, and a summarizer explains the results in plain
+English. The UI keeps multi-turn conversation memory. No local models, no Docker, no external
 database servers.
 
 ## Problem Statement

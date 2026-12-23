@@ -45,14 +45,24 @@ END-TO-END FLOW (what happens when you ask a question)
       the graph terminates immediately - the LLM is never asked to bypass
       a security rule.
 
-5. should_continue routes:
+5. verify_and_summarize (read queries only):
+   a. A second LLM call semantically reviews the SQL against the question
+      and sample rows ("does this actually answer it?"). A "fail" verdict
+      feeds back into generate_sql as healing feedback while retries
+      remain.
+   b. A third LLM call summarizes the result rows in plain English.
+   c. The completed turn is appended to conversation_history, which is
+      injected (last 5 turns) into subsequent prompts for multi-turn
+      memory ("now filter those to last month").
+
+6. should_continue routes:
    - success            -> END
    - security_violation -> END (no retry, by design)
    - error & retry_count < max_retries -> back to generate_sql
      (max_retries default = 3, so at most 4 total executions)
    - error & retries exhausted -> END with status "error"
 
-6. src/main.py prints the provider actually used, the SQL, reasoning,
+7. src/main.py prints the provider actually used, the SQL, reasoning,
    attempt count, whether healing occurred, a formatted result table and
    total latency.
 
