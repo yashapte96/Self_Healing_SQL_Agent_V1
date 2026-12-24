@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 HF_BASE_URL = "https://router.huggingface.co/v1"
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 
 
 class LLMError(Exception):
@@ -91,6 +92,13 @@ PROVIDERS: dict[str, ProviderConfig] = {
         model_env="HF_MODEL",
         default_model="deepseek-ai/DeepSeek-V3.2",
     ),
+    "gemini": ProviderConfig(
+        name="gemini",
+        base_url=GEMINI_BASE_URL,
+        api_key_env="GEMINI_API_KEY",
+        model_env="GEMINI_MODEL",
+        default_model="gemini-2.5-flash",
+    ),
 }
 
 # Errors that justify trying the fallback provider.
@@ -116,7 +124,13 @@ WRITE_MODE_INSTRUCTIONS = (
     "UPDATE statements must reference ONLY column names present in the "
     "schema - never invent columns. For IDENTITY/auto-increment primary "
     "key columns, OMIT them from INSERT column lists so the engine "
-    "generates values; never insert explicit identity values. String "
+    "generates values; never insert explicit identity values. When "
+    "inserting rows into related tables, put parent tables FIRST in the "
+    "batch and load child rows with INSERT ... SELECT that joins back to "
+    "the parent on a unique column (e.g. INSERT INTO Orders (CustomerID, "
+    "OrderDate) SELECT CustomerID, GETDATE() FROM Customers WHERE Email "
+    "= 'a@b.c') instead of hardcoding IDs - hardcoded IDs fail when "
+    "parents are empty or IDs differ. String "
     "literals use single quotes exactly once (e.g. 'Active'), never "
     "doubled quotes (''Active'') - doubled quotes are a syntax error in "
     "most engines."
@@ -126,9 +140,10 @@ SYSTEM_PROMPT = (
     "You are an expert relational database query generator. Given a database "
     "schema and a "
     "natural-language question, respond with ONLY a JSON object containing "
-    'exactly these keys: "sql_query" (SQL text - a single statement for '
-    'reads, or semicolon-separated write statements only when WRITE MODE '
-    'instructions permit), '
+    'exactly these keys: "sql_query" (SQL text - normally a single '
+    "statement; when the question has multiple independent parts you MAY "
+    "return several SELECT/WITH statements separated by semicolons, each "
+    "answering one part - never mix reads with writes), "
     '"reasoning" (a short explanation), and "tables_used" (a non-empty list '
     "of real table names from the schema). Never output anything outside "
     "the JSON object. Never "
@@ -340,7 +355,7 @@ class LLMClient:
         if not candidates:
             raise LLMError(
                 "Auto mode needs at least one provider key. Set "
-                "GROQ_API_KEY and/or HF_TOKEN."
+                "GROQ_API_KEY, HF_TOKEN and/or GEMINI_API_KEY."
             )
         # Pre-build clients so lazy init doesn't race inside threads.
         usable = []
