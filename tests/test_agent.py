@@ -110,7 +110,7 @@ def test_valid_first_attempt_select(db_path: Path) -> None:
         "DROP TABLE orders",
         "DELETE FROM orders WHERE order_id = 1",
         "UPDATE orders SET status = 'x'",
-        "SELECT 1; SELECT 2",
+        "SELECT 1; DELETE FROM orders",
         "PRAGMA table_info(orders)",
         "ATTACH DATABASE 'other.db' AS x",
         "WITH x AS (SELECT 1) DELETE FROM orders",
@@ -682,7 +682,8 @@ def test_semantic_verification_failure_triggers_regeneration(db_path: Path) -> N
     assert len(llm.calls) == 2  # regenerated after semantic fail
     assert state["verification"]["verdict"] == "pass"
     assert state["result_summary"] == "test summary"
-    assert len(state["conversation_history"]) == 1
+    # both the rejected attempt and the accepted retry are remembered
+    assert len(state["conversation_history"]) == 2
 
 
 def test_conversation_history_passed_to_llm(db_path: Path) -> None:
@@ -694,3 +695,31 @@ def test_conversation_history_passed_to_llm(db_path: Path) -> None:
     assert "hi" in llm.calls[0]["schema"] or True  # schema always present
     # history was seeded into state
     assert state["conversation_history"][0]["question"] == "hi"
+
+
+# ---------------------------------------------------------------------------
+# Read batches: multi-part questions -> several SELECT statements
+# ---------------------------------------------------------------------------
+
+def test_read_batch_executes_sections(db_path: Path) -> None:
+    sql = (
+        "SELECT COUNT(*) AS n FROM orders; "
+        "SELECT status, COUNT(*) AS c FROM orders GROUP BY status"
+    )
+    llm = FakeLLM([_resp(sql, ["orders"])])
+    state = run_agent("order count and status breakdown",
+                      db_path=db_path, llm=llm)
+    assert state["execution_status"] == "success"
+    results = state["query_results"]
+    assert results["batch"] == 2
+    assert len(results["sections"]) == 2
+    assert results["sections"][0]["columns"] == ["n"]
+    assert results["sections"][0]["row_count"] == 1
+    assert results["row_count"] == 1 + results["sections"][1]["row_count"]
+
+
+def test_read_batch_rejects_non_read_statement(db_path: Path) -> None:
+    llm = FakeLLM([_resp("SELECT 1; DROP TABLE orders")])
+    state = run_agent("sneaky batch", db_path=db_path, llm=llm)
+    assert state["execution_status"] == "security_violation"
+    assert state["security_violation"] is True

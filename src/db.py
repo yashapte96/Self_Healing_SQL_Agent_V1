@@ -245,6 +245,26 @@ def classify_statement(sql: str) -> str:
     return "other"
 
 
+def validate_read_batch(sql: str) -> list[str]:
+    """Validate a (possibly multi-statement) read batch.
+
+    Every statement must independently be a read-only SELECT/WITH query;
+    writes, admin ops and unknown statements are rejected. Returns the
+    validated statements in order.
+    """
+    statements = split_sql_statements(sql)
+    if not statements:
+        raise SecurityViolationError("Empty SQL statement.")
+    validated = []
+    for stmt in statements:
+        if classify_statement(stmt) != "read":
+            raise SecurityViolationError(
+                "Read batches may only contain SELECT/WITH statements."
+            )
+        validated.append(validate_readonly_sql(stmt))
+    return validated
+
+
 def validate_write_batch(sql: str) -> list[str]:
     """Validate a (possibly multi-statement) write batch.
 
@@ -489,6 +509,26 @@ class BaseBackend:
 
     def execute_readonly(self, sql: str) -> dict[str, Any]:
         raise NotImplementedError
+
+    def execute_read_batch(self, sql: str) -> dict[str, Any]:
+        """Execute a semicolon-separated batch of read-only statements.
+
+        Every statement is validated independently, then run in order.
+        Results are returned as labeled ``sections`` - one per statement -
+        since heterogeneous result sets cannot be merged into one table.
+        """
+        statements = validate_read_batch(sql)
+        sections = []
+        for stmt in statements:
+            result = self.execute_readonly(stmt)
+            result["sql"] = stmt
+            sections.append(result)
+        return {
+            "columns": [], "rows": [],
+            "row_count": sum(s["row_count"] for s in sections),
+            "truncated": any(s["truncated"] for s in sections),
+            "write": False, "batch": len(sections), "sections": sections,
+        }
 
     def execute_write(self, sql: str) -> dict[str, Any]:
         raise NotImplementedError

@@ -129,13 +129,12 @@ def execute_sql_node(state: AgentState, target: DBTarget) -> dict[str, Any]:
     # --- Write statements: opt-in + whitelist + confirmation gate -----------
     statements = split_sql_statements(sql)
     multi = len(statements) > 1
-    if multi:
-        # Batches are only allowed when EVERY statement is a write/admin
-        # op - reads can never be smuggled into a batch.
-        kinds = {classify_statement(s) for s in statements}
-        write_batch = kinds <= {"write", "admin"}
-    else:
-        write_batch = False
+    kinds = {classify_statement(s) for s in statements} if multi else set()
+    # Batches are only allowed when EVERY statement is a write/admin op
+    # (writes) or EVERY statement is a read (multi-part questions) -
+    # reads and writes can never be mixed.
+    write_batch = multi and kinds <= {"write", "admin"}
+    read_batch = multi and kinds == {"read"}
     if is_write_request(sql) or is_admin_sql(sql) or write_batch:
         if multi and not write_batch:
             history[-1]["error"] = (
@@ -193,9 +192,12 @@ def execute_sql_node(state: AgentState, target: DBTarget) -> dict[str, Any]:
             "healed": bool(state.get("retry_count", 0) > 0),
         }
 
-    # --- Read statements ----------------------------------------------------
+    # --- Read statements (single or all-read batch) ------------------------
     try:
-        result = target.backend.execute_readonly(sql)
+        if read_batch:
+            result = target.backend.execute_read_batch(sql)
+        else:
+            result = target.backend.execute_readonly(sql)
         if history:
             history[-1].update(row_count=result["row_count"])
         return {
@@ -231,16 +233,51 @@ def verify_and_summarize_node(state: AgentState, llm: LLMClient) -> dict[str, An
     A "fail" verdict feeds back into generate_sql as healing feedback while
     retries remain; the executed results are still preserved in state.
     """
-    if state.get("execution_status") != "success":
-        return {}
+    # Record EVERY completed turn for multi-turn memory - reads, writes,
+    # pending confirmations and failures - so follow-up questions keep
+    # context ("now insert into the table we just created").
+    status = state.get("execution_status")
+    if status in ("success", "pending_write", "error",
+                  "security_violation", "failed"):
+        history = list(state.get("conversation_history", []))
+        history.append({
+            "question": state["user_question"],
+            "sql": state.get("generated_sql", ""),
+            "row_count": (state.get("query_results") or {}).get(
+                "row_count", 0),
+            "status": status,
+        })
+        base_update: dict[str, Any] = {
+            "conversation_history": history[-20:],
+        }
+    else:
+        base_update = {}
+
+    if status != "success":
+        return base_update
     results = state.get("query_results") or {}
     if results.get("write"):
-        return {}
+        return base_update
 
     verify_fn = getattr(llm, "verify_sql", None)
     summarize_fn = getattr(llm, "summarize_results", None)
     update: dict[str, Any] = {}
     verification = None
+
+    # Read batches return heterogeneous sections - flatten them into a
+    # digest the verifier/summarizer can reason about.
+    sections = results.get("sections") or []
+    if sections:
+        v_columns = ["section", "detail"]
+        v_rows = [
+            [f"Query {i}",
+             f"columns={s.get('columns')} rows={s.get('rows', [])[:5]} "
+             f"({s.get('row_count', 0)} total)"]
+            for i, s in enumerate(sections, 1)
+        ]
+    else:
+        v_columns = results.get("columns", [])
+        v_rows = results.get("rows", [])
 
     if verify_fn is not None:
         try:
@@ -248,8 +285,8 @@ def verify_and_summarize_node(state: AgentState, llm: LLMClient) -> dict[str, An
                 state["user_question"],
                 state.get("generated_sql", ""),
                 state.get("database_schema", ""),
-                results.get("rows", []),
-                results.get("columns", []),
+                v_rows,
+                v_columns,
             )
         except Exception as exc:
             logger.warning("Semantic verification failed: %s", exc)
@@ -260,6 +297,7 @@ def verify_and_summarize_node(state: AgentState, llm: LLMClient) -> dict[str, An
     if verdict == "fail":
         explanation = (verification or {}).get("explanation", "")
         update["error_message"] = f"Semantic check failed: {explanation}"
+        update.update(base_update)
         return update
 
     if summarize_fn is not None:
@@ -267,22 +305,15 @@ def verify_and_summarize_node(state: AgentState, llm: LLMClient) -> dict[str, An
             summary = summarize_fn(
                 state["user_question"],
                 state.get("generated_sql", ""),
-                results.get("columns", []),
-                results.get("rows", []),
+                v_columns,
+                v_rows,
                 results.get("row_count", 0),
             )
             update["result_summary"] = summary.get("summary", "")
         except Exception as exc:
             logger.warning("Result summarization failed: %s", exc)
 
-    # Record the completed turn for multi-turn memory.
-    history = list(state.get("conversation_history", []))
-    history.append({
-        "question": state["user_question"],
-        "sql": state.get("generated_sql", ""),
-        "row_count": results.get("row_count", 0),
-    })
-    update["conversation_history"] = history[-20:]
+    update.update(base_update)
     return update
 
 
