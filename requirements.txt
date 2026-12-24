@@ -5,6 +5,8 @@ python-dotenv==1.2.4
 pytest==9.2.0
 ruff==0.17.8
 streamlit==1.69.0
+fastapi==0.168.4
+uvicorn[standard]==0.58.0
 sqlalchemy==2.0.59
 psycopg2-binary==2.9.13
 pymysql==1.2.4

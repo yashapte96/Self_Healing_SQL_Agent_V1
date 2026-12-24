@@ -1,10 +1,11 @@
-"""One-command launcher: starts the Streamlit UI (frontend + agent backend).
+"""One-command launcher: starts the FastAPI backend + React frontend.
 
 Usage:
     python app.py
 
-The Streamlit app embeds the full agent backend (LLM client, LangGraph
-state machine, database backends) in-process - no separate server needed.
+Serves the built React app (frontend/dist) and the REST API on
+http://localhost:8000. If the frontend has not been built yet, run:
+    cd frontend && npm install && npm run build
 """
 
 from __future__ import annotations
@@ -14,21 +15,22 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent
-APP_PATH = REPO_ROOT / "ui" / "app.py"
+DIST = REPO_ROOT / "frontend" / "dist" / "index.html"
 
 
 def main() -> int:
-    if not APP_PATH.exists():
-        print(f"UI script not found: {APP_PATH}")
+    if not DIST.exists():
+        print("Frontend not built yet. Run:")
+        print("    cd frontend && npm install && npm run build")
+        print("then re-run `python app.py`.\n")
         return 1
-    cmd = [
-        sys.executable, "-m", "streamlit", "run", str(APP_PATH),
-        "--server.headless", "true",
-    ]
-    print("Starting Self-Healing SQL Agent UI...")
-    print("The agent backend (LLM + LangGraph + DB) runs inside this process.")
+    print("Starting Self-Healing SQL Agent...")
+    print("Open http://localhost:8000 in your browser.")
     print("Press Ctrl+C to stop.\n")
-    return subprocess.call(cmd, cwd=REPO_ROOT)
+    return subprocess.call([
+        sys.executable, "-m", "uvicorn", "backend.app:app",
+        "--host", "0.0.0.0", "--port", "8000",
+    ], cwd=REPO_ROOT)
 
 
 if __name__ == "__main__":

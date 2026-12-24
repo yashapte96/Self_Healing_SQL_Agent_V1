@@ -33,3 +33,8 @@ Thumbs.db
 # Agent tool dirs (local only)
 .agents/
 .claude/
+data/chats.json
+
+# Frontend
+node_modules/
+frontend/dist/
