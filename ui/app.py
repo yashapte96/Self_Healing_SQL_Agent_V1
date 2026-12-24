@@ -20,6 +20,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from dotenv import load_dotenv  # noqa: E402
+from src import chat_store  # noqa: E402
 from src.db import DBTarget, resolve_target  # noqa: E402
 from src.graph import confirm_pending_write, run_agent  # noqa: E402
 from src.llm_client import PROVIDERS  # noqa: E402
@@ -179,10 +180,24 @@ def _pretty_sql(sql: str | None) -> str:
 
 def _render_results(results: dict[str, Any]) -> None:
     if results.get("write"):
-        st.success(f"Write executed — {results['row_count']} row(s) "
-                   "affected.", title="Write complete")
+        batch = results.get("batch")
+        suffix = f" ({batch} statements)" if batch else ""
+        st.success(f"Write executed{suffix} — "
+                   f"{results['row_count']} row(s) affected.",
+                   title="Write complete")
         return
     import pandas as pd
+    sections = results.get("sections") or []
+    if sections:
+        for i, section in enumerate(sections, 1):
+            st.caption(f"Query {i} — {section['row_count']} row(s)")
+            st.code(_pretty_sql(section.get("sql")), language="sql")
+            st.dataframe(
+                pd.DataFrame(section["rows"],
+                             columns=section["columns"]),
+                width="stretch", hide_index=True,
+            )
+        return
     st.dataframe(
         pd.DataFrame(results["rows"], columns=results["columns"]),
         width="stretch",
@@ -261,19 +276,76 @@ def _render_state(state: dict[str, Any], target: DBTarget,
                 st.caption(f"OK — {a['row_count']} row(s)")
 
 
+def _record_turn(chat: dict[str, Any], question: str, state: dict[str, Any],
+                 latency: float | None = None) -> None:
+    """Append a turn to the chat transcript (all terminal states)."""
+    status_now = state.get("execution_status")
+    if status_now == "pending_write":
+        # No transcript/stats yet, but the pending state must be stored so
+        # the confirm/discard flow can find it.
+        chat["last_state"] = state
+        chat["llm_history"] = state.get("conversation_history", [])
+        return
+    stats = chat["stats"]
+    stats["queries"] += 1
+    if latency:
+        stats["latency_total"] += latency
+    if state.get("healed"):
+        stats["healed"] += 1
+    if status_now not in ("success", "pending_write"):
+        stats["fails"] += 1
+    pu = state.get("provider_used") or "?"
+    stats["providers"][pu] = stats["providers"].get(pu, 0) + 1
+
+    is_ok = status_now == "success"
+    chat["turns"].append({
+        "id": uuid.uuid4().hex,
+        "question": question,
+        "sql": state.get("generated_sql"),
+        "summary": state.get("result_summary") if is_ok else None,
+        "note": (state.get("error_message") or f"Query failed "
+                 f"({status_now})") if not is_ok else None,
+        "status": status_now,
+        "row_count": (state.get("query_results") or {}).get(
+            "row_count", 0),
+    })
+    chat["llm_history"] = state.get("conversation_history", [])
+    chat["last_state"] = state
+    chat["write_repairs"] = 0
+
+
+# --------------------------- Current chat ----------------------------------
+chat = chat_store.get_chat(st.session_state.get("chat_id"))
+st.session_state["chat_id"] = chat["id"]
+
+
 # ------------------------------ Sidebar ------------------------------------
 with st.sidebar:
-    st.header("Agent configuration")
+    st.header("Chats")
+
+    def _new_chat() -> None:
+        st.session_state["chat_id"] = None
 
     st.button("New chat", icon=":material/edit_square:",
-              width="stretch", type="primary",
-              on_click=lambda: st.session_state.update(
-                  display_history=[], history=[], last_state=None,
-                  write_repairs=0,
-                  stats={"queries": 0, "healed": 0, "fails": 0,
-                         "latency_total": 0.0, "providers": {}},
-                  conn_test=None),
-              help="Clear the conversation and session stats")
+              width="stretch", type="primary", on_click=_new_chat)
+
+    st.caption("Recent")
+    current_id = st.session_state.get("chat_id")
+    recent = [c for c in chat_store.list_chats() if c.get("turns")][:12]
+    with st.container(gap="small"):
+        for c in recent:
+            label = ("**" + c.get("title", "New chat") + "**"
+                     if c["id"] == current_id else c.get("title",
+                                                        "New chat"))
+            st.button(
+                label, type="tertiary", wrap=False,
+                key=f"chat_{c['id']}",
+                on_click=lambda cid=c["id"]:
+                    st.session_state.update(chat_id=cid),
+            )
+
+    st.divider()
+    st.header("Agent configuration")
 
     provider = st.selectbox(
         "Provider", ["auto", *sorted(PROVIDERS)], index=0,
@@ -316,10 +388,7 @@ with st.sidebar:
 
     st.divider()
     st.subheader("Session stats")
-    stats = st.session_state.setdefault("stats", {
-        "queries": 0, "healed": 0, "fails": 0, "latency_total": 0.0,
-        "providers": {},
-    })
+    stats = chat["stats"]
     c1, c2 = st.columns(2)
     c1.metric("Queries", stats["queries"])
     c2.metric("Self-healed", stats["healed"])
@@ -348,14 +417,22 @@ st.caption("Natural language → SQL → guarded execution → "
 chat_col, info_col = st.columns([5, 2])
 
 with chat_col:
-    # Chat transcript
-    for turn in st.session_state.get("display_history", []):
+    # Chat transcript (persisted per chat)
+    for turn in chat["turns"]:
         with st.chat_message("user", avatar=":material/person:"):
             st.write(turn["question"])
         with st.chat_message("assistant",
                              avatar=":material/healing:"):
-            if turn.get("summary"):
-                st.write(turn["summary"])
+            t_status = turn.get("status", "success")
+            if t_status == "success":
+                if turn.get("summary"):
+                    st.write(turn["summary"])
+            elif t_status == "pending_write":
+                st.write("Write request awaiting confirmation.")
+            else:
+                st.error(turn.get("note")
+                         or f"Query failed ({t_status})",
+                         title="Failed")
             st.code(_pretty_sql(turn.get("sql")), language="sql")
             st.caption(f"{turn.get('row_count', 0)} row(s)")
             st.feedback("thumbs",
@@ -366,7 +443,7 @@ with chat_col:
     suggestion_slot = st.empty()
     prompt = st.chat_input(
         "Ask about your data…", submit_mode="disable")
-    if not st.session_state.get("display_history"):
+    if not chat["turns"]:
         selected = suggestion_slot.pills(
             "Try asking:", list(SUGGESTIONS.keys()),
             label_visibility="collapsed")
@@ -401,7 +478,7 @@ with chat_col:
                             provider=provider,
                             max_retries=max_retries,
                             allow_writes=allow_writes,
-                            history=st.session_state.get("history", []),
+                            history=chat["llm_history"],
                         )
                     except Exception as exc:
                         st.error(f"Agent failed: {exc}",
@@ -410,41 +487,16 @@ with chat_col:
                     latency = time.monotonic() - start
 
                 if state is not None:
-                    # ---- session stats ----
-                    stats = st.session_state["stats"]
-                    stats["queries"] += 1
-                    stats["latency_total"] += latency
-                    if state.get("healed"):
-                        stats["healed"] += 1
-                    if state.get("execution_status") not in (
-                            "success", "pending_write"):
-                        stats["fails"] += 1
-                    pu = state.get("provider_used") or "?"
-                    stats["providers"][pu] = \
-                        stats["providers"].get(pu, 0) + 1
-
-                    st.session_state["last_state"] = state
-                    st.session_state["write_repairs"] = 0
-                    st.session_state["history"] = state.get(
-                        "conversation_history", [])
-                    turn_id = uuid.uuid4().hex
-                    if state.get("execution_status") == "success":
-                        st.session_state.setdefault(
-                            "display_history", []).append({
-                                "id": turn_id,
-                                "question": prompt,
-                                "sql": state.get("generated_sql"),
-                                "summary": state.get("result_summary"),
-                                "row_count": (state.get("query_results")
-                                              or {}).get("row_count", 0),
-                            })
+                    _record_turn(chat, prompt, state, latency)
+                    chat_store.save_chat(chat)
                     _render_state(state, target, latency)
-                    st.feedback("thumbs", key=f"fb_live_{turn_id}",
+                    st.feedback("thumbs",
+                                key=f"fb_live_{uuid.uuid4().hex}",
                                 persist_state="session")
                 st.rerun()
 
-    # Pending write confirmation
-    state = st.session_state.get("last_state")
+    # Pending write confirmation (per chat)
+    state = chat.get("last_state")
     if state and state.get("execution_status") == "pending_write":
         pending = state.get("pending_write") or {}
         st.warning("The agent wants to run a **write/admin** statement "
@@ -456,31 +508,31 @@ with chat_col:
             try:
                 update = confirm_pending_write(state)
                 state.update(update)
-                st.session_state["last_state"] = state
+                chat["last_state"] = state
                 results = state.get("query_results") or {}
-                st.session_state.setdefault(
-                    "display_history", []).append({
-                        "id": uuid.uuid4().hex,
-                        "question": state.get("user_question", ""),
-                        "sql": (state.get("pending_write") or {}).get("sql")
-                               or state.get("generated_sql"),
-                        "summary": "Write executed — "
-                                   f"{results.get('row_count', 0)} "
-                                   "row(s) affected.",
-                        "row_count": results.get("row_count", 0),
-                    })
-                # Schema changed - force the explorer to re-inspect.
+                chat["turns"].append({
+                    "id": uuid.uuid4().hex,
+                    "question": state.get("user_question", ""),
+                    "sql": state.get("generated_sql"),
+                    "summary": f"Write executed — "
+                               f"{results.get('row_count', 0)} "
+                               "row(s) affected.",
+                    "status": "success",
+                    "row_count": results.get("row_count", 0),
+                })
                 st.session_state["schema_v"] = \
                     st.session_state.get("schema_v", 0) + 1
+                chat_store.save_chat(chat)
                 st.success("Write executed.", title="Done")
                 st.rerun()
             except Exception as exc:
                 # Self-heal once: feed the exact DB error back and let the
                 # agent regenerate the write statement.
-                repairs = st.session_state.get("write_repairs", 0)
+                repairs = chat.get("write_repairs", 0)
                 if repairs < 1:
-                    st.session_state["write_repairs"] = repairs + 1
-                    st.session_state["last_state"] = state
+                    chat["write_repairs"] = repairs + 1
+                    chat["last_state"] = state
+                    chat_store.save_chat(chat)
                     with st.spinner("Write failed - regenerating a fixed "
                                     "statement…"):
                         try:
@@ -490,33 +542,55 @@ with chat_col:
                                 provider=provider,
                                 max_retries=max_retries,
                                 allow_writes=allow_writes,
-                                history=st.session_state.get("history", []),
+                                history=chat["llm_history"],
                                 previous_sql=(state.get("pending_write")
                                               or {}).get("sql")
                                              or state.get("generated_sql"),
                                 repair_error=str(exc),
                             )
-                            st.session_state["last_state"] = state
-                            st.session_state["history"] = state.get(
+                            chat["last_state"] = state
+                            chat["llm_history"] = state.get(
                                 "conversation_history", [])
-                            if state.get("execution_status") == "pending_write":
-                                st.warning("Regenerated SQL below - review "
-                                           "and confirm again.",
+                            r_status = state.get("execution_status")
+                            if r_status == "pending_write":
+                                st.warning("Regenerated SQL below - "
+                                           "review and confirm again.",
                                            title="Repair ready")
                             else:
+                                chat["turns"].append({
+                                    "id": uuid.uuid4().hex,
+                                    "question": state.get(
+                                        "user_question", ""),
+                                    "sql": state.get("generated_sql"),
+                                    "summary": None,
+                                    "note": state.get("error_message")
+                                            or f"Repair failed "
+                                               f"({r_status})",
+                                    "status": r_status or "failed",
+                                    "row_count": 0,
+                                })
                                 st.error(f"Repair failed: "
                                          f"{state.get('error_message')}",
                                          title="Repair failed")
+                            chat_store.save_chat(chat)
                             st.rerun()
                         except Exception as exc2:
-                            st.error(f"Write failed: {exc} | repair error: "
-                                     f"{exc2}", title="Write error")
+                            st.error(f"Write failed: {exc} | repair "
+                                     f"error: {exc2}", title="Write error")
                 else:
                     st.error(f"Write failed: {exc}", title="Write error")
         if c2.button("Discard", icon=":material/delete:"):
-            state["execution_status"] = "failed"
-            state["pending_write"] = None
-            st.session_state["last_state"] = state
+            chat["turns"].append({
+                "id": uuid.uuid4().hex,
+                "question": state.get("user_question", ""),
+                "sql": state.get("generated_sql"),
+                "summary": None,
+                "note": "Write request discarded.",
+                "status": "failed",
+                "row_count": 0,
+            })
+            chat["last_state"] = None
+            chat_store.save_chat(chat)
             st.rerun()
 
 with info_col:
