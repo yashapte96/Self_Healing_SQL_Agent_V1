@@ -15,7 +15,36 @@
   --err-text: #991b1b;
   --info-bg: #dbeafe;
   --info-text: #1e40af;
+  --code-bg: #0f172a;
+  --code-text: #e2e8f0;
+  --hover: #f3f4f6;
+  --active-bg: #eff6ff;
+  color-scheme: light;
   font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+}
+
+[data-theme="dark"] {
+  --bg: #0b1120;
+  --panel: #111827;
+  --border: #1f2937;
+  --text: #e5e7eb;
+  --muted: #9ca3af;
+  --accent: #3b82f6;
+  --accent-dark: #2563eb;
+  --danger: #f87171;
+  --warn-bg: #451a03;
+  --warn-text: #fcd34d;
+  --ok-bg: #052e16;
+  --ok-text: #86efac;
+  --err-bg: #450a0a;
+  --err-text: #fca5a5;
+  --info-bg: #172554;
+  --info-text: #93c5fd;
+  --code-bg: #020617;
+  --code-text: #e2e8f0;
+  --hover: #1f2937;
+  --active-bg: #172554;
+  color-scheme: dark;
 }
 
 * { box-sizing: border-box; }
@@ -29,7 +58,9 @@ body { margin: 0; background: var(--bg); color: var(--text); }
   border-right: 1px solid var(--border); padding: 16px;
   display: flex; flex-direction: column; gap: 8px; overflow-y: auto;
 }
-.sidebar h1 { font-size: 17px; margin: 0 0 8px; }
+.sidebar h1 { font-size: 17px; margin: 0; }
+.sidebar-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.theme-btn { padding: 4px 8px; font-size: 15px; line-height: 1; }
 .sidebar label { font-size: 12px; color: var(--muted); margin-top: 6px; }
 .sidebar select, .sidebar input[type="text"], .sidebar input:not([type]) {
   width: 100%; padding: 6px 8px; border: 1px solid var(--border);
@@ -46,13 +77,13 @@ body { margin: 0; background: var(--bg); color: var(--text); }
 .chat-item {
   display: flex; align-items: center; border-radius: 6px;
 }
-.chat-item.active { background: #eff6ff; }
+.chat-item.active { background: var(--active-bg); }
 .chat-link {
   flex: 1; text-align: left; background: none; border: none;
   padding: 7px 8px; font-size: 13px; cursor: pointer; color: var(--text);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.chat-link:hover { background: #f3f4f6; }
+.chat-link:hover { background: var(--hover); }
 .icon-btn {
   background: none; border: none; color: var(--muted); cursor: pointer;
   font-size: 16px; padding: 4px 8px;
@@ -104,7 +135,7 @@ body { margin: 0; background: var(--bg); color: var(--text); }
 .notice.info { background: var(--info-bg); color: var(--info-text); }
 
 .sql {
-  background: #0f172a; color: #e2e8f0; padding: 12px; border-radius: 8px;
+  background: var(--code-bg); color: var(--code-text); padding: 12px; border-radius: 8px;
   font-size: 12px; overflow-x: auto; white-space: pre; margin: 8px 0;
 }
 .reasoning { font-size: 13px; color: var(--muted); white-space: pre-wrap; }
@@ -162,7 +193,7 @@ button {
   font: inherit; cursor: pointer; border: 1px solid var(--border);
   background: var(--panel); border-radius: 8px; padding: 7px 12px; font-size: 13px;
 }
-button:hover:not(:disabled) { background: #f3f4f6; }
+button:hover:not(:disabled) { background: var(--hover); }
 button:disabled { opacity: .55; cursor: default; }
 button.primary {
   background: var(--accent); border-color: var(--accent); color: #fff;

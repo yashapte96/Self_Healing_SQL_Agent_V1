@@ -208,7 +208,16 @@ export default function App() {
   const [busy, setBusy] = useState(false)
   const [live, setLive] = useState(null)       // {state, latency}
   const [connTest, setConnTest] = useState(null)
+  const [theme, setTheme] = useState(
+    () => document.documentElement.dataset.theme || 'light')
   const bottomRef = useRef(null)
+
+  const toggleTheme = () => {
+    const next = theme === 'dark' ? 'light' : 'dark'
+    setTheme(next)
+    document.documentElement.dataset.theme = next
+    localStorage.setItem('theme', next)
+  }
 
   const refreshChats = () => api.listChats().then(setChats).catch(() => {})
 
@@ -299,7 +308,13 @@ export default function App() {
   return (
     <div className="app">
       <aside className="sidebar">
-        <h1>Self-Healing SQL Agent</h1>
+        <div className="sidebar-top">
+          <h1>Self-Healing SQL Agent</h1>
+          <button className="ghost theme-btn" onClick={toggleTheme}
+            title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}>
+            {theme === 'dark' ? '☀️' : '🌙'}
+          </button>
+        </div>
         <button className="primary block" onClick={newChat}>+ New chat</button>
         <div className="section-label">Recent</div>
         <div className="chat-list">
